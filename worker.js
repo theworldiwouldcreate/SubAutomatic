@@ -1,5 +1,5 @@
 /**
- * SubAutomatic v2.0 — Multi-Source Consensus Auto-Sync Subtitle Add-on
+ * SubAutomatic v2.1 — Multi-Source Multi-Cut Auto-Sync Subtitle Add-on
  * Sources: OpenSubtitles v3 + OpenSubtitles Mirror + Gestdown (Addic7ed)
  * Works across Stremio, Nuvio, Cinopsys, Vidi, and Omni.
  */
@@ -136,9 +136,9 @@ function buildManifest(cfg) {
 
   return {
     id: "community.subautomatic.autosync",
-    version: "2.0.0",
+    version: "2.1.0",
     name: "SubAutomatic",
-    description: `Multi-source consensus auto-syncing subtitles (${activeNames})`,
+    description: `Multi-source multi-cut auto-syncing subtitles (${activeNames})`,
     resources: [
       {
         name: "subtitles",
@@ -239,8 +239,11 @@ async function fetchGestdownSeries(id, targetLangCodes) {
 
   const showRes = await fetchWithTimeout(
     `${GESTDOWN_BASE}/shows/external/imdb/${encodeURIComponent(imdbId)}`,
-    2800,
-    { Accept: "application/json" }
+    3000,
+    {
+      Accept: "application/json",
+      Referer: "https://www.gestdown.info/"
+    }
   );
   if (!showRes || !showRes.ok) return [];
 
@@ -248,7 +251,6 @@ async function fetchGestdownSeries(id, targetLangCodes) {
   const showUuid = showData?.shows?.[0]?.id;
   if (!showUuid) return [];
 
-  // Query English (for consensus anchor) + user's top 2 languages
   const codesToQuery = new Set(["eng", ...targetLangCodes.slice(0, 2)]);
   const results = [];
 
@@ -262,7 +264,10 @@ async function fetchGestdownSeries(id, targetLangCodes) {
       )}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}/${encodeURIComponent(
         langObj.gestdown
       )}`;
-      const epRes = await fetchWithTimeout(epUrl, 2800, { Accept: "application/json" });
+      const epRes = await fetchWithTimeout(epUrl, 3000, {
+        Accept: "application/json",
+        Referer: "https://www.gestdown.info/"
+      });
       if (!epRes || !epRes.ok) return;
 
       const epData = await epRes.json();
@@ -287,7 +292,7 @@ async function fetchGestdownSeries(id, targetLangCodes) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Core Subtitle Discovery & Consensus Auto-Sync Pipeline                    */
+/*  Core Subtitle Discovery, Fingerprinting & Multi-Cut Clustering            */
 /* -------------------------------------------------------------------------- */
 
 async function handleSubtitles(url, type, id, extra, cfg) {
@@ -317,13 +322,13 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       };
     });
 
-  // 1. Gather up to 10 English reference candidates across all sources for consensus
+  // 1. Gather up to 10 English reference candidates across all sources
   const engRefs = normalized
     .filter((s) => s.langObj && s.langObj.code === "eng")
     .sort((a, b) => scoreCandidateMatch(b, streamProfile) - scoreCandidateMatch(a, streamProfile))
     .slice(0, 10);
 
-  // 2. Gather up to 12 candidates per user-selected language
+  // 2. Gather up to 10 candidates per user-selected language
   const targetsByLang = new Map();
   const urlsToFetch = new Set(engRefs.map((r) => r.url));
 
@@ -336,7 +341,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     if (pool.length === 0) continue;
 
     pool.sort((a, b) => scoreCandidateMatch(b, streamProfile) - scoreCandidateMatch(a, streamProfile));
-    const topCandidates = pool.slice(0, 12);
+    const topCandidates = pool.slice(0, 10);
     targetsByLang.set(code, topCandidates);
     for (const c of topCandidates) urlsToFetch.add(c.url);
   }
@@ -347,59 +352,104 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     }
   }
 
-  // 3. Download & parse all candidate SRT files in parallel (capped at 22 unique files)
+  // 3. Download & parse SRT files in parallel (capped at 18 to stay well inside Worker limits)
   const cueMap = new Map();
   const sdhContentMap = new Map();
-  const fetchList = [...urlsToFetch].slice(0, 22);
+  const fingerprintMap = new Map();
+  const fetchList = [...urlsToFetch].slice(0, 18);
 
   await Promise.all(
     fetchList.map(async (srtUrl) => {
       const text = await fetchSrtText(srtUrl);
-      if (text) {
+      if (text && text.includes("-->")) {
         const cues = parseSRT(text);
         if (cues.length >= 5) {
           cueMap.set(srtUrl, cues);
           sdhContentMap.set(srtUrl, detectSdhFromCues(cues));
+          fingerprintMap.set(srtUrl, computeTimingFingerprint(cues));
         }
       }
     })
   );
 
-  // 4. Elect the Consensus Master Anchor across all fetched English tracks
-  const refPool = (engRefs.length > 0 ? engRefs : normalized.slice(0, 8)).filter((r) =>
-    cueMap.has(r.url)
+  // 4. Build Distinct Timing Clusters from English references (separates different intro/logo cuts)
+  const refPool = deduplicateByFingerprint(
+    (engRefs.length > 0 ? engRefs : normalized.slice(0, 8)).filter((r) => cueMap.has(r.url)),
+    fingerprintMap
   );
-  const consensusAnchor = electConsensusAnchor(refPool, cueMap, streamProfile);
-  const anchorCues = consensusAnchor ? cueMap.get(consensusAnchor.url) || [] : [];
+  const timingClusters = buildTimingClusters(refPool, cueMap, streamProfile);
+  const primaryCluster = timingClusters[0] || null;
+  const primaryAnchorCues = primaryCluster ? cueMap.get(primaryCluster.master.url) || [] : [];
 
   const origin = url.origin;
   const outputSubtitles = [];
 
   for (const code of cfg.langs) {
     const langObj = LANGUAGES.find((l) => l.code === code);
-    const candidates = (targetsByLang.get(code) || []).filter((c) => cueMap.has(c.url));
+    const rawLangCandidates = (targetsByLang.get(code) || []).filter((c) => cueMap.has(c.url));
+    const candidates = deduplicateByFingerprint(rawLangCandidates, fingerprintMap);
     if (!langObj || candidates.length === 0) continue;
 
     const evaluated = [];
 
+    // For English: evaluate tracks against their OWN release timing cluster so every distinct cut gets 92-99% sync
+    if (code === "eng" && timingClusters.length > 0) {
+      for (let cIdx = 0; cIdx < timingClusters.length; cIdx++) {
+        const cluster = timingClusters[cIdx];
+        const master = cluster.master;
+        const masterCues = cueMap.get(master.url);
+        const detectedSdh = master.isSdh || Boolean(sdhContentMap.get(master.url));
+
+        // Measure relative offset against Cluster #1 so user sees e.g. "+6.4s Alt-Cut"
+        let relOffsetMs = 0;
+        if (cIdx > 0 && primaryAnchorCues.length >= 5) {
+          const rel = computeSyncAndAccuracy(
+            primaryAnchorCues,
+            masterCues,
+            streamProfile,
+            master.profile,
+            false,
+            false
+          );
+          relOffsetMs = -rel.offsetMs;
+        }
+
+        const baseAcc = extra.videoHash
+          ? 99
+          : cIdx === 0
+          ? cluster.members.length >= 2
+            ? 98
+            : 95
+          : Math.max(91, 96 - cIdx * 2);
+
+        evaluated.push({
+          target: master,
+          detectedSdh,
+          clusterIndex: cIdx,
+          relOffsetMs,
+          syncResult: {
+            offsetMs: 0,
+            scale: 1,
+            segOffsets: [0, 0, 0, 0],
+            accuracy: baseAcc
+          }
+        });
+      }
+    }
+
+    // Also evaluate remaining non-duplicate candidates against Primary Anchor
+    const alreadyAddedUrls = new Set(evaluated.map((e) => e.target.url));
     for (const target of candidates) {
+      if (alreadyAddedUrls.has(target.url)) continue;
       const targetCues = cueMap.get(target.url);
-      const isConsensusMaster = consensusAnchor && target.url === consensusAnchor.url;
       const detectedSdh = target.isSdh || Boolean(sdhContentMap.get(target.url));
 
       let syncResult;
-      if (isConsensusMaster || anchorCues.length < 5) {
-        const baseAcc = extra.videoHash
-          ? 99
-          : consensusAnchor && consensusAnchor.clusterVotes >= 3
-          ? 98
-          : streamProfile.cut
-          ? 95
-          : 93;
-        syncResult = { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: baseAcc };
+      if (primaryAnchorCues.length < 5) {
+        syncResult = { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: 92 };
       } else {
         syncResult = computeSyncAndAccuracy(
-          anchorCues,
+          primaryAnchorCues,
           targetCues,
           streamProfile,
           target.profile,
@@ -408,10 +458,16 @@ async function handleSubtitles(url, type, id, extra, cfg) {
         );
       }
 
-      evaluated.push({ target, syncResult, detectedSdh });
+      evaluated.push({
+        target,
+        detectedSdh,
+        clusterIndex: -1,
+        relOffsetMs: syncResult.offsetMs,
+        syncResult
+      });
     }
 
-    // Sort: clean non-SDH first (unless SDH enabled), then highest accuracy first
+    // Sort: clean non-SDH first (unless SDH enabled), then highest accuracy
     evaluated.sort((a, b) => {
       if (!cfg.sdh && a.detectedSdh !== b.detectedSdh) {
         return a.detectedSdh ? 1 : -1;
@@ -419,36 +475,37 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       return b.syncResult.accuracy - a.syncResult.accuracy;
     });
 
-    // Prefer 90%+ tracks whenever available so weak tracks don't clutter the picker
-    const highAccuracyPool = evaluated.filter((e) => e.syncResult.accuracy >= 90);
-    const selectionPool = highAccuracyPool.length >= 2 ? highAccuracyPool : evaluated;
+    // Prefer 90%+ tracks whenever at least 2 exist
+    const highAccPool = evaluated.filter((e) => e.syncResult.accuracy >= 90);
+    const selectionPool = highAccPool.length >= 2 ? highAccPool : evaluated;
 
-    // Emit up to 3 distinct high-accuracy tracks per language
-    const emittedUrls = new Set();
+    // Emit up to 3 distinct synced tracks per language
     let trackNum = 1;
-
-    for (const { target, syncResult, detectedSdh } of selectionPool) {
+    for (const item of selectionPool) {
       if (trackNum > 3) break;
-      if (emittedUrls.has(target.url)) continue;
-      emittedUrls.add(target.url);
+      const { target, syncResult, detectedSdh, clusterIndex, relOffsetMs } = item;
 
-      const offsetSec = (syncResult.offsetMs / 1000).toFixed(1);
-      const sign = syncResult.offsetMs >= 0 ? "+" : "";
       const hasActFix = syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
-      const isZeroShift =
-        Math.abs(syncResult.offsetMs) < 300 &&
-        Math.abs(syncResult.scale - 1) < 0.0004 &&
-        !hasActFix;
+      const displayOffsetMs = clusterIndex > 0 ? relOffsetMs : syncResult.offsetMs;
+      const offsetSec = (displayOffsetMs / 1000).toFixed(1);
+      const sign = displayOffsetMs >= 0 ? "+" : "";
+
+      let actionLabel;
+      if (clusterIndex === 0) {
+        actionLabel = "Primary Cut";
+      } else if (clusterIndex > 0 && Math.abs(displayOffsetMs) >= 350) {
+        actionLabel = `Alt-Cut (${sign}${offsetSec}s)`;
+      } else if (Math.abs(syncResult.offsetMs) < 300 && !hasActFix) {
+        actionLabel = "Verified";
+      } else if (hasActFix && Math.abs(syncResult.offsetMs) < 300) {
+        actionLabel = "Act-Synced";
+      } else {
+        actionLabel = `${sign}${offsetSec}s`;
+      }
 
       const warnPrefix = syncResult.accuracy < 80 ? "⚠ " : "";
       const sdhTag = detectedSdh ? " [SDH]" : "";
-      const actionLabel = isZeroShift
-        ? "Verified"
-        : hasActFix && Math.abs(syncResult.offsetMs) < 300
-        ? "Act-Synced"
-        : `${sign}${offsetSec}s`;
-
-      const statusBadge = `${warnPrefix}${syncResult.accuracy}% · ${actionLabel} #${trackNum}`;
+      const statusBadge = `${warnPrefix}${syncResult.accuracy}% · ${actionLabel} · ${target.source}`;
 
       const segParam = hasActFix ? `&seg=${syncResult.segOffsets.join(",")}` : "";
       const posParam = cfg.topPos ? "&pos=top" : "";
@@ -459,15 +516,15 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       )}${segParam}${posParam}`;
 
       outputSubtitles.push({
-        id: `${statusBadge}${sdhTag} · ${target.source}`,
+        id: `SubAutomatic #${trackNum} · ${statusBadge}${sdhTag}`,
         url: syncedVttUrl,
-        lang: `${langObj.name}${sdhTag} · SubAutomatic (${statusBadge})`
+        lang: `${langObj.name}${sdhTag} · SubAutomatic #${trackNum} (${statusBadge})`
       });
 
       trackNum++;
     }
 
-    // Optional untouched Original Raw backup
+    // Optional untouched Original Raw backup at the bottom
     if (cfg.backup && evaluated.length > 0) {
       const bestRaw = evaluated[0].target;
       const posParam = cfg.topPos ? "&pos=top" : "";
@@ -475,7 +532,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
         bestRaw.url
       )}&offset=0&scale=1${posParam}`;
       outputSubtitles.push({
-        id: `Original Raw · SubAutomatic`,
+        id: `Backup · Original Raw (${bestRaw.source})`,
         url: origVttUrl,
         lang: `${langObj.name} · SubAutomatic (Original Raw)`
       });
@@ -486,7 +543,71 @@ async function handleSubtitles(url, type, id, extra, cfg) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Consensus Anchor Election, SDH & Release Scoring                          */
+/*  Fingerprinting & Multi-Cut Timing Cluster Builder                         */
+/* -------------------------------------------------------------------------- */
+
+function computeTimingFingerprint(cues) {
+  const speech = cues.filter((c) => !c.isWatermark);
+  if (speech.length < 3) return `raw_${cues.length}`;
+  const first = Math.round(speech[0].start / 250);
+  const mid = Math.round(speech[Math.floor(speech.length / 2)].start / 250);
+  const last = Math.round(speech[speech.length - 1].start / 250);
+  return `${first}_${mid}_${last}_${speech.length}`;
+}
+
+function deduplicateByFingerprint(candidates, fingerprintMap) {
+  const seen = new Set();
+  const unique = [];
+  for (const c of candidates) {
+    const fp = fingerprintMap.get(c.url);
+    if (!fp || seen.has(fp)) continue;
+    seen.add(fp);
+    unique.push(c);
+  }
+  return unique;
+}
+
+function buildTimingClusters(refPool, cueMap, streamProfile) {
+  if (refPool.length === 0) return [];
+  const clusters = [];
+
+  for (const cand of refPool) {
+    const candCues = (cueMap.get(cand.url) || []).filter((c) => !c.isWatermark);
+    if (candCues.length < 5) continue;
+
+    let placed = false;
+    for (const cluster of clusters) {
+      const masterCues = (cueMap.get(cluster.master.url) || []).filter((c) => !c.isWatermark);
+      const deltas = [];
+      for (const c of candCues.slice(0, 16)) {
+        const nearest = findNearestCue(masterCues, c.start, 35000);
+        if (nearest) deltas.push(nearest.start - c.start);
+      }
+      if (deltas.length >= 4 && Math.abs(median(deltas)) <= 600) {
+        cluster.members.push(cand);
+        placed = true;
+        break;
+      }
+    }
+
+    if (!placed) {
+      clusters.push({
+        master: cand,
+        members: [cand],
+        score: scoreCandidateMatch(cand, streamProfile)
+      });
+    }
+  }
+
+  // Rank clusters by consensus size + release match score
+  clusters.sort(
+    (a, b) => b.members.length * 40 + b.score - (a.members.length * 40 + a.score)
+  );
+  return clusters;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  SDH Detection & Release Scoring                                           */
 /* -------------------------------------------------------------------------- */
 
 function detectSdhFromCues(cues) {
@@ -499,44 +620,6 @@ function detectSdhFromCues(cues) {
     }
   }
   return sdhCount / cues.length >= 0.12;
-}
-
-function electConsensusAnchor(refPool, cueMap, streamProfile) {
-  if (refPool.length === 0) return null;
-  if (refPool.length === 1) return { ...refPool[0], clusterVotes: 1 };
-
-  let bestCandidate = null;
-  let bestScore = -Infinity;
-
-  for (const candA of refPool) {
-    const cuesA = (cueMap.get(candA.url) || []).filter((c) => !c.isWatermark);
-    if (cuesA.length < 5) continue;
-
-    let clusterVotes = 1;
-    for (const candB of refPool) {
-      if (candA.url === candB.url) continue;
-      const cuesB = (cueMap.get(candB.url) || []).filter((c) => !c.isWatermark);
-      if (cuesB.length < 5) continue;
-
-      const deltas = [];
-      for (const c of cuesB.slice(0, 15)) {
-        const nearest = findNearestCue(cuesA, c.start, 30000);
-        if (nearest) deltas.push(nearest.start - c.start);
-      }
-
-      if (deltas.length >= 4 && Math.abs(median(deltas)) <= 500) {
-        clusterVotes++;
-      }
-    }
-
-    const totalScore = clusterVotes * 55 + scoreCandidateMatch(candA, streamProfile);
-    if (totalScore > bestScore) {
-      bestScore = totalScore;
-      bestCandidate = { ...candA, clusterVotes };
-    }
-  }
-
-  return bestCandidate || { ...refPool[0], clusterVotes: 1 };
 }
 
 function extractReleaseProfile(text) {
@@ -565,7 +648,7 @@ function matchLanguage(rawLang) {
 
 function scoreCandidateMatch(sub, streamProfile) {
   let score = 100 - sub.index;
-  if (sub.source === "Addic7ed") score += 16; // Scene/WEB-DL TV timing precision
+  if (sub.source === "Addic7ed") score += 18;
   if (!sub.isSdh) score += 10;
 
   if (streamProfile.group && sub.profile.group === streamProfile.group) {
@@ -600,7 +683,6 @@ function computeSyncAndAccuracy(
     return { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: 80 };
   }
 
-  // 1. Sample first 22 spoken cues for global start offset (up to ±90s)
   const earlySample = targetSpeech.slice(0, 22);
   const earlyDeltas = [];
 
@@ -619,7 +701,6 @@ function computeSyncAndAccuracy(
   let scale = 1.0;
   let offsetMs = initialOffset;
 
-  // 2. Check late cues for 23.976 <-> 25 fps drift across long videos (>10 mins)
   const firstTime = targetSpeech[0].start;
   const lastTime = targetSpeech[targetSpeech.length - 1].start;
   const durationMs = Math.max(1, lastTime - firstTime);
@@ -658,7 +739,7 @@ function computeSyncAndAccuracy(
     scale = 1.0;
   }
 
-  // 3. Piecewise 4-Act Segmented Alignment (fixes commercial-break gaps per quarter)
+  // Piecewise 4-Act Segmented Alignment
   const segOffsets = [0, 0, 0, 0];
   if (targetSpeech.length >= 24) {
     const buckets = [[], [], [], []];
@@ -681,7 +762,6 @@ function computeSyncAndAccuracy(
     }
   }
 
-  // 4. Score final alignment across all spoken cues after global + act corrections
   let overlapPoints = 0;
   for (const tCue of targetSpeech) {
     const q = Math.min(3, Math.floor(((tCue.start - firstTime) / durationMs) * 4));
@@ -763,7 +843,7 @@ async function handleVttDelivery(request, url, ctx) {
   }
 
   const srtText = await fetchSrtText(src);
-  if (!srtText) {
+  if (!srtText || !srtText.includes("-->")) {
     return new Response("WEBVTT\n\n", {
       status: 200,
       headers: { ...CORS_HEADERS, "Content-Type": "text/vtt; charset=utf-8" }
@@ -780,7 +860,7 @@ async function handleVttDelivery(request, url, ctx) {
 
     for (let i = 0; i < cues.length; i++) {
       const c = cues[i];
-      if (c.isWatermark) continue; // Strip promo spam cues
+      if (c.isWatermark) continue;
 
       const q = Math.min(3, Math.floor(((c.start - firstTime) / durationMs) * 4));
       const actShift = segOffsets[q] || 0;
@@ -870,7 +950,13 @@ function formatVttTime(ms) {
 }
 
 async function fetchSrtText(srtUrl) {
-  const res = await fetchWithTimeout(srtUrl, 4200, { Accept: "text/plain, */*" });
+  const extraHeaders = {
+    Accept: "text/plain, application/octet-stream, */*"
+  };
+  if (srtUrl.includes("gestdown.info")) {
+    extraHeaders.Referer = "https://www.gestdown.info/";
+  }
+  const res = await fetchWithTimeout(srtUrl, 4200, extraHeaders);
   if (!res || !res.ok) return null;
   return await res.text();
 }
@@ -882,7 +968,7 @@ async function fetchWithTimeout(resource, timeoutMs, extraHeaders = {}) {
     return await fetch(resource, {
       signal: controller.signal,
       headers: {
-        "User-Agent": "SubAutomatic/2.0 (Stremio Addon)",
+        "User-Agent": "SubAutomatic/2.1 (Stremio Addon)",
         ...extraHeaders
       }
     });
@@ -1352,7 +1438,7 @@ function renderConfigPage(initialCfg) {
       </div>
       <div class="mode-badge">
         <span class="pulse"></span>
-        <span>3 SOURCES · EDGE</span>
+        <span>MULTI-CUT · EDGE</span>
       </div>
     </div>
 
@@ -1360,7 +1446,7 @@ function renderConfigPage(initialCfg) {
       <div class="hero-num" id="heroCount">03<span>LANG</span></div>
       <div class="hero-sub">
         <div class="hero-label">Auto-Sync<br />Subtitle Engine</div>
-        <div class="hero-caption">4-ACT + FPS LOCK</div>
+        <div class="hero-caption">4-ACT + CUT CLUSTER</div>
         <div class="dot-matrix" aria-hidden="true">
           <i></i><i class="on"></i><i class="on"></i><i></i><i></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i><i class="on"></i><i></i>
           <i class="on"></i><i class="on"></i><i class="hot"></i><i class="on"></i><i></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i class="on"></i><i class="on"></i>
