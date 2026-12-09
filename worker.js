@@ -1,26 +1,30 @@
 /**
- * SubAutomatic — Zero-Key Auto-Sync Stremio Subtitle Add-on
- * Multi-Track Consensus Clustering + Live Accuracy Scoring
+ * SubAutomatic v2.0 — Multi-Source Consensus Auto-Sync Subtitle Add-on
+ * Sources: OpenSubtitles v3 + OpenSubtitles Mirror + Gestdown (Addic7ed)
+ * Works across Stremio, Nuvio, Cinopsys, Vidi, and Omni.
  */
 
 const OPENSUBS_V3_BASE = "https://opensubtitles-v3.strem.io";
+const OPENSUBS_MIRROR_BASE = "https://opensubtitles.strem.fun";
+const GESTDOWN_BASE = "https://api.gestdown.info";
 
 const LANGUAGES = [
-  { code: "eng", aliases: ["eng", "en"], name: "English", region: "GLOBAL · DEFAULT" },
-  { code: "tel", aliases: ["tel", "te"], name: "Telugu", region: "INDIA · SOUTH" },
-  { code: "hin", aliases: ["hin", "hi"], name: "Hindi", region: "INDIA · NORTH" },
-  { code: "tam", aliases: ["tam", "ta"], name: "Tamil", region: "INDIA · SOUTH" },
-  { code: "spa", aliases: ["spa", "es"], name: "Spanish", region: "GLOBAL · LATAM" },
-  { code: "fre", aliases: ["fre", "fra", "fr"], name: "French", region: "EUROPE · FR" },
-  { code: "ger", aliases: ["ger", "deu", "de"], name: "German", region: "EUROPE · DE" },
-  { code: "kor", aliases: ["kor", "ko"], name: "Korean", region: "ASIA · KR" }
+  { code: "eng", aliases: ["eng", "en"], gestdown: "English", name: "English", region: "GLOBAL · DEFAULT" },
+  { code: "tel", aliases: ["tel", "te"], gestdown: "Telugu", name: "Telugu", region: "INDIA · SOUTH" },
+  { code: "hin", aliases: ["hin", "hi"], gestdown: "Hindi", name: "Hindi", region: "INDIA · NORTH" },
+  { code: "tam", aliases: ["tam", "ta"], gestdown: "Tamil", name: "Tamil", region: "INDIA · SOUTH" },
+  { code: "spa", aliases: ["spa", "es"], gestdown: "Spanish", name: "Spanish", region: "GLOBAL · LATAM" },
+  { code: "fre", aliases: ["fre", "fra", "fr"], gestdown: "French", name: "French", region: "EUROPE · FR" },
+  { code: "ger", aliases: ["ger", "deu", "de"], gestdown: "German", name: "German", region: "EUROPE · DE" },
+  { code: "kor", aliases: ["kor", "ko"], gestdown: "Korean", name: "Korean", region: "ASIA · KR" }
 ];
 
 const DEFAULT_CONFIG = {
   langs: ["eng", "tel", "hin"],
   backup: true,
   fpsFix: true,
-  sdh: false
+  sdh: false,
+  topPos: false
 };
 
 const WATERMARK_PATTERNS = [
@@ -33,6 +37,7 @@ const WATERMARK_PATTERNS = [
   /subdl\.com/i,
   /subscene/i,
   /addic7ed/i,
+  /gestdown/i,
   /www\.[a-z0-9-]+\.[a-z]{2,}/i,
   /https?:\/\//i
 ];
@@ -115,7 +120,8 @@ function decodeConfig(encoded) {
       langs: langs.length > 0 ? langs : ["eng"],
       backup: parsed.backup !== false,
       fpsFix: parsed.fpsFix !== false,
-      sdh: Boolean(parsed.sdh)
+      sdh: Boolean(parsed.sdh),
+      topPos: Boolean(parsed.topPos)
     };
   } catch {
     return DEFAULT_CONFIG;
@@ -130,9 +136,9 @@ function buildManifest(cfg) {
 
   return {
     id: "community.subautomatic.autosync",
-    version: "1.2.0",
+    version: "2.0.0",
     name: "SubAutomatic",
-    description: `Consensus auto-syncing subtitles with match accuracy (${activeNames})`,
+    description: `Multi-source consensus auto-syncing subtitles (${activeNames})`,
     resources: [
       {
         name: "subtitles",
@@ -172,18 +178,120 @@ function parseExtraArgs(rawExtra, searchParams) {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Multi-Source Discovery (OpenSubtitles v3 + Mirror + Gestdown)             */
+/* -------------------------------------------------------------------------- */
+
+async function fetchAllSources(type, id, extra, cfg) {
+  const tasks = [
+    fetchStremioSubAddon(OPENSUBS_V3_BASE, "OSv3", type, id, extra),
+    fetchStremioSubAddon(OPENSUBS_MIRROR_BASE, "OSMirror", type, id, extra)
+  ];
+
+  if (type === "series") {
+    tasks.push(fetchGestdownSeries(id, cfg.langs));
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const combined = [];
+  const seenUrls = new Set();
+
+  for (const res of settled) {
+    if (res.status !== "fulfilled" || !Array.isArray(res.value)) continue;
+    for (const item of res.value) {
+      if (!item || !item.url || seenUrls.has(item.url)) continue;
+      seenUrls.add(item.url);
+      combined.push(item);
+    }
+  }
+
+  return combined;
+}
+
+async function fetchStremioSubAddon(baseUrl, sourceTag, type, id, extra) {
+  const safeId = id
+    .split(":")
+    .map((part) => encodeURIComponent(part))
+    .join(":");
+
+  const params = [];
+  if (extra.videoHash) params.push(`videoHash=${encodeURIComponent(extra.videoHash)}`);
+  if (extra.videoSize) params.push(`videoSize=${encodeURIComponent(extra.videoSize)}`);
+  if (extra.filename) params.push(`filename=${encodeURIComponent(extra.filename)}`);
+
+  const endpoint =
+    params.length > 0
+      ? `${baseUrl}/subtitles/${type}/${safeId}/${params.join("&")}.json`
+      : `${baseUrl}/subtitles/${type}/${safeId}.json`;
+
+  const res = await fetchWithTimeout(endpoint, 4200);
+  if (!res || !res.ok) return [];
+
+  const data = await res.json();
+  const subs = Array.isArray(data.subtitles) ? data.subtitles : [];
+  return subs.map((s) => ({ ...s, source: sourceTag }));
+}
+
+async function fetchGestdownSeries(id, targetLangCodes) {
+  const parts = id.split(":");
+  if (parts.length < 3) return [];
+  const [imdbId, season, episode] = parts;
+  if (!imdbId.startsWith("tt")) return [];
+
+  const showRes = await fetchWithTimeout(
+    `${GESTDOWN_BASE}/shows/external/imdb/${encodeURIComponent(imdbId)}`,
+    2800,
+    { Accept: "application/json" }
+  );
+  if (!showRes || !showRes.ok) return [];
+
+  const showData = await showRes.json();
+  const showUuid = showData?.shows?.[0]?.id;
+  if (!showUuid) return [];
+
+  // Query English (for consensus anchor) + user's top 2 languages
+  const codesToQuery = new Set(["eng", ...targetLangCodes.slice(0, 2)]);
+  const results = [];
+
+  await Promise.all(
+    [...codesToQuery].map(async (code) => {
+      const langObj = LANGUAGES.find((l) => l.code === code);
+      if (!langObj || !langObj.gestdown) return;
+
+      const epUrl = `${GESTDOWN_BASE}/subtitles/get/${encodeURIComponent(
+        showUuid
+      )}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}/${encodeURIComponent(
+        langObj.gestdown
+      )}`;
+      const epRes = await fetchWithTimeout(epUrl, 2800, { Accept: "application/json" });
+      if (!epRes || !epRes.ok) return;
+
+      const epData = await epRes.json();
+      const matches = Array.isArray(epData?.matchingSubtitles) ? epData.matchingSubtitles : [];
+
+      for (const m of matches.slice(0, 6)) {
+        if (m.completed === false || !m.downloadUri) continue;
+        const fullUrl = m.downloadUri.startsWith("http")
+          ? m.downloadUri
+          : `${GESTDOWN_BASE}${m.downloadUri}`;
+        results.push({
+          id: `gestdown_${m.subtitleId}_${m.version || ""}${m.hearingImpaired ? "_SDH" : ""}`,
+          url: fullUrl,
+          lang: code,
+          source: "Addic7ed"
+        });
+      }
+    })
+  );
+
+  return results;
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Core Subtitle Discovery & Consensus Auto-Sync Pipeline                    */
 /* -------------------------------------------------------------------------- */
 
 async function handleSubtitles(url, type, id, extra, cfg) {
-  const upstreamUrl = buildUpstreamUrl(type, id, extra);
-  const res = await fetchWithTimeout(upstreamUrl, 5000);
-  if (!res || !res.ok) {
-    return jsonResponse({ subtitles: [] });
-  }
-
-  const data = await res.json();
-  const rawSubs = Array.isArray(data.subtitles) ? data.subtitles : [];
+  const rawSubs = await fetchAllSources(type, id, extra, cfg);
   if (rawSubs.length === 0) {
     return jsonResponse({ subtitles: [] });
   }
@@ -195,12 +303,13 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     .filter((s) => s && s.url && s.lang)
     .map((s, index) => {
       const langObj = matchLanguage(s.lang);
-      const isSdh = /sdh|hearing|cc|hi\b/i.test(`${s.id || ""} ${s.lang || ""} ${s.url || ""}`);
+      const isSdh = /sdh|hearing|cc|\bhi\b/i.test(`${s.id || ""} ${s.lang || ""} ${s.url || ""}`);
       const profile = extractReleaseProfile(`${s.id || ""} ${s.url || ""}`);
       return {
         index,
         rawId: s.id || `sub_${index}`,
         url: s.url,
+        source: s.source || "OSv3",
         rawLang: s.lang.toLowerCase(),
         langObj,
         isSdh,
@@ -208,13 +317,13 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       };
     });
 
-  // 1. Gather up to 7 English reference candidates to establish true timing consensus
+  // 1. Gather up to 10 English reference candidates across all sources for consensus
   const engRefs = normalized
     .filter((s) => s.langObj && s.langObj.code === "eng")
     .sort((a, b) => scoreCandidateMatch(b, streamProfile) - scoreCandidateMatch(a, streamProfile))
-    .slice(0, 7);
+    .slice(0, 10);
 
-  // 2. Gather up to 4 candidates per user-selected language
+  // 2. Gather up to 12 candidates per user-selected language
   const targetsByLang = new Map();
   const urlsToFetch = new Set(engRefs.map((r) => r.url));
 
@@ -222,32 +331,33 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     let pool = normalized.filter((s) => s.langObj && s.langObj.code === code);
     if (!cfg.sdh) {
       const nonSdh = pool.filter((s) => !s.isSdh);
-      if (nonSdh.length > 0) pool = nonSdh;
+      if (nonSdh.length >= 3) pool = nonSdh;
     }
     if (pool.length === 0) continue;
 
     pool.sort((a, b) => scoreCandidateMatch(b, streamProfile) - scoreCandidateMatch(a, streamProfile));
-    const topCandidates = pool.slice(0, 4);
+    const topCandidates = pool.slice(0, 12);
     targetsByLang.set(code, topCandidates);
     for (const c of topCandidates) urlsToFetch.add(c.url);
   }
 
   if (engRefs.length === 0) {
-    for (const s of normalized.slice(0, 6)) {
+    for (const s of normalized.slice(0, 8)) {
       urlsToFetch.add(s.url);
     }
   }
 
-  // 3. Download & parse all candidate SRT files in parallel
+  // 3. Download & parse all candidate SRT files in parallel (capped at 22 unique files)
   const cueMap = new Map();
   const sdhContentMap = new Map();
+  const fetchList = [...urlsToFetch].slice(0, 22);
 
   await Promise.all(
-    [...urlsToFetch].map(async (srtUrl) => {
+    fetchList.map(async (srtUrl) => {
       const text = await fetchSrtText(srtUrl);
       if (text) {
         const cues = parseSRT(text);
-        if (cues.length > 0) {
+        if (cues.length >= 5) {
           cueMap.set(srtUrl, cues);
           sdhContentMap.set(srtUrl, detectSdhFromCues(cues));
         }
@@ -255,8 +365,8 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     })
   );
 
-  // 4. Elect the Consensus Master Anchor
-  const refPool = (engRefs.length > 0 ? engRefs : normalized.slice(0, 6)).filter((r) =>
+  // 4. Elect the Consensus Master Anchor across all fetched English tracks
+  const refPool = (engRefs.length > 0 ? engRefs : normalized.slice(0, 8)).filter((r) =>
     cueMap.has(r.url)
   );
   const consensusAnchor = electConsensusAnchor(refPool, cueMap, streamProfile);
@@ -282,11 +392,11 @@ async function handleSubtitles(url, type, id, extra, cfg) {
         const baseAcc = extra.videoHash
           ? 99
           : consensusAnchor && consensusAnchor.clusterVotes >= 3
-          ? 97
+          ? 98
           : streamProfile.cut
-          ? 94
-          : 91;
-        syncResult = { offsetMs: 0, scale: 1, accuracy: baseAcc };
+          ? 95
+          : 93;
+        syncResult = { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: baseAcc };
       } else {
         syncResult = computeSyncAndAccuracy(
           anchorCues,
@@ -301,7 +411,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       evaluated.push({ target, syncResult, detectedSdh });
     }
 
-    // Prioritize clean dialogue over SDH when SDH toggle is OFF, then sort by accuracy
+    // Sort: clean non-SDH first (unless SDH enabled), then highest accuracy first
     evaluated.sort((a, b) => {
       if (!cfg.sdh && a.detectedSdh !== b.detectedSdh) {
         return a.detectedSdh ? 1 : -1;
@@ -309,36 +419,47 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       return b.syncResult.accuracy - a.syncResult.accuracy;
     });
 
-    // Emit up to 3 genuinely synced versions per language
-    const emittedBuckets = new Set();
+    // Prefer 90%+ tracks whenever available so weak tracks don't clutter the picker
+    const highAccuracyPool = evaluated.filter((e) => e.syncResult.accuracy >= 90);
+    const selectionPool = highAccuracyPool.length >= 2 ? highAccuracyPool : evaluated;
+
+    // Emit up to 3 distinct high-accuracy tracks per language
+    const emittedUrls = new Set();
     let trackNum = 1;
 
-    for (const { target, syncResult, detectedSdh } of evaluated) {
+    for (const { target, syncResult, detectedSdh } of selectionPool) {
       if (trackNum > 3) break;
-
-      const bucketKey = `${Math.round(syncResult.offsetMs / 350)}_${Math.round(
-        syncResult.scale * 1000
-      )}_${detectedSdh ? "sdh" : "clean"}`;
-      if (emittedBuckets.has(bucketKey) && trackNum > 1) continue;
-      emittedBuckets.add(bucketKey);
+      if (emittedUrls.has(target.url)) continue;
+      emittedUrls.add(target.url);
 
       const offsetSec = (syncResult.offsetMs / 1000).toFixed(1);
       const sign = syncResult.offsetMs >= 0 ? "+" : "";
+      const hasActFix = syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
       const isZeroShift =
-        Math.abs(syncResult.offsetMs) < 300 && Math.abs(syncResult.scale - 1) < 0.0004;
+        Math.abs(syncResult.offsetMs) < 300 &&
+        Math.abs(syncResult.scale - 1) < 0.0004 &&
+        !hasActFix;
 
-      const warnPrefix = syncResult.accuracy < 70 ? "⚠ " : "";
+      const warnPrefix = syncResult.accuracy < 80 ? "⚠ " : "";
       const sdhTag = detectedSdh ? " [SDH]" : "";
-      const statusBadge = isZeroShift
-        ? `${warnPrefix}${syncResult.accuracy}% · Verified #${trackNum}`
-        : `${warnPrefix}${syncResult.accuracy}% · ${sign}${offsetSec}s #${trackNum}`;
+      const actionLabel = isZeroShift
+        ? "Verified"
+        : hasActFix && Math.abs(syncResult.offsetMs) < 300
+        ? "Act-Synced"
+        : `${sign}${offsetSec}s`;
 
+      const statusBadge = `${warnPrefix}${syncResult.accuracy}% · ${actionLabel} #${trackNum}`;
+
+      const segParam = hasActFix ? `&seg=${syncResult.segOffsets.join(",")}` : "";
+      const posParam = cfg.topPos ? "&pos=top" : "";
       const syncedVttUrl = `${origin}/sub.vtt?src=${encodeURIComponent(
         target.url
-      )}&offset=${Math.round(syncResult.offsetMs)}&scale=${syncResult.scale.toFixed(6)}`;
+      )}&offset=${Math.round(syncResult.offsetMs)}&scale=${syncResult.scale.toFixed(
+        6
+      )}${segParam}${posParam}`;
 
       outputSubtitles.push({
-        id: `${statusBadge}${sdhTag} · SubAutomatic`,
+        id: `${statusBadge}${sdhTag} · ${target.source}`,
         url: syncedVttUrl,
         lang: `${langObj.name}${sdhTag} · SubAutomatic (${statusBadge})`
       });
@@ -346,12 +467,13 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       trackNum++;
     }
 
-    // Include untouched Original Raw backup if enabled
-    if (cfg.backup) {
+    // Optional untouched Original Raw backup
+    if (cfg.backup && evaluated.length > 0) {
       const bestRaw = evaluated[0].target;
+      const posParam = cfg.topPos ? "&pos=top" : "";
       const origVttUrl = `${origin}/sub.vtt?src=${encodeURIComponent(
         bestRaw.url
-      )}&offset=0&scale=1`;
+      )}&offset=0&scale=1${posParam}`;
       outputSubtitles.push({
         id: `Original Raw · SubAutomatic`,
         url: origVttUrl,
@@ -361,23 +483,6 @@ async function handleSubtitles(url, type, id, extra, cfg) {
   }
 
   return jsonResponse({ subtitles: outputSubtitles }, 200, "public, max-age=300");
-}
-
-function buildUpstreamUrl(type, id, extra) {
-  const safeId = id
-    .split(":")
-    .map((part) => encodeURIComponent(part))
-    .join(":");
-
-  const params = [];
-  if (extra.videoHash) params.push(`videoHash=${encodeURIComponent(extra.videoHash)}`);
-  if (extra.videoSize) params.push(`videoSize=${encodeURIComponent(extra.videoSize)}`);
-  if (extra.filename) params.push(`filename=${encodeURIComponent(extra.filename)}`);
-
-  if (params.length > 0) {
-    return `${OPENSUBS_V3_BASE}/subtitles/${type}/${safeId}/${params.join("&")}.json`;
-  }
-  return `${OPENSUBS_V3_BASE}/subtitles/${type}/${safeId}.json`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -424,7 +529,7 @@ function electConsensusAnchor(refPool, cueMap, streamProfile) {
       }
     }
 
-    const totalScore = clusterVotes * 50 + scoreCandidateMatch(candA, streamProfile);
+    const totalScore = clusterVotes * 55 + scoreCandidateMatch(candA, streamProfile);
     if (totalScore > bestScore) {
       bestScore = totalScore;
       bestCandidate = { ...candA, clusterVotes };
@@ -459,15 +564,16 @@ function matchLanguage(rawLang) {
 }
 
 function scoreCandidateMatch(sub, streamProfile) {
-  let score = 100 - sub.index * 2;
-  if (!sub.isSdh) score += 8;
+  let score = 100 - sub.index;
+  if (sub.source === "Addic7ed") score += 16; // Scene/WEB-DL TV timing precision
+  if (!sub.isSdh) score += 10;
 
   if (streamProfile.group && sub.profile.group === streamProfile.group) {
     score += 45;
   }
   if (streamProfile.cut) {
     if (sub.profile.cut === streamProfile.cut) score += 30;
-    else if (sub.profile.cut && sub.profile.cut !== streamProfile.cut) score -= 20;
+    else if (sub.profile.cut && sub.profile.cut !== streamProfile.cut) score -= 18;
   } else {
     if (sub.profile.cut === "WEB") score += 20;
     if (sub.profile.cut === "CAM") score -= 40;
@@ -476,7 +582,7 @@ function scoreCandidateMatch(sub, streamProfile) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Multi-Cue Median Offset, FPS Drift & Accuracy Math                        */
+/*  Multi-Cue Median + FPS Drift + 4-Act Piecewise Segmented Alignment        */
 /* -------------------------------------------------------------------------- */
 
 function computeSyncAndAccuracy(
@@ -491,10 +597,11 @@ function computeSyncAndAccuracy(
   const targetSpeech = targetCues.filter((c) => !c.isWatermark);
 
   if (anchorSpeech.length < 5 || targetSpeech.length < 5) {
-    return { offsetMs: 0, scale: 1, accuracy: 82 };
+    return { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: 80 };
   }
 
-  const earlySample = targetSpeech.slice(0, 20);
+  // 1. Sample first 22 spoken cues for global start offset (up to ±90s)
+  const earlySample = targetSpeech.slice(0, 22);
   const earlyDeltas = [];
 
   for (const tCue of earlySample) {
@@ -505,15 +612,17 @@ function computeSyncAndAccuracy(
   }
 
   if (earlyDeltas.length < 3) {
-    return { offsetMs: 0, scale: 1, accuracy: 72 };
+    return { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: 70 };
   }
 
   const initialOffset = median(earlyDeltas);
   let scale = 1.0;
   let offsetMs = initialOffset;
 
-  const durationMs = targetSpeech[targetSpeech.length - 1].start - targetSpeech[0].start;
-  let lateMedianResidual = 0;
+  // 2. Check late cues for 23.976 <-> 25 fps drift across long videos (>10 mins)
+  const firstTime = targetSpeech[0].start;
+  const lastTime = targetSpeech[targetSpeech.length - 1].start;
+  const durationMs = Math.max(1, lastTime - firstTime);
 
   if (durationMs > 600000 && targetSpeech.length >= 25) {
     const lateSample = targetSpeech.slice(-15);
@@ -528,8 +637,7 @@ function computeSyncAndAccuracy(
     }
 
     if (lateResiduals.length >= 4) {
-      lateMedianResidual = median(lateResiduals);
-
+      const lateMedianResidual = median(lateResiduals);
       if (allowFpsFix && Math.abs(lateMedianResidual) > 650) {
         const t0 = earlySample[0].start;
         const t1 = lateSample[lateSample.length - 1].start;
@@ -539,7 +647,6 @@ function computeSyncAndAccuracy(
           if (candidateScale >= 0.952 && candidateScale <= 1.048) {
             scale = candidateScale;
             offsetMs = t0 + initialOffset - t0 * scale;
-            lateMedianResidual = 0;
           }
         }
       }
@@ -551,30 +658,54 @@ function computeSyncAndAccuracy(
     scale = 1.0;
   }
 
+  // 3. Piecewise 4-Act Segmented Alignment (fixes commercial-break gaps per quarter)
+  const segOffsets = [0, 0, 0, 0];
+  if (targetSpeech.length >= 24) {
+    const buckets = [[], [], [], []];
+    for (const tCue of targetSpeech) {
+      const q = Math.min(3, Math.floor(((tCue.start - firstTime) / durationMs) * 4));
+      const baseAligned = tCue.start * scale + offsetMs;
+      const nearest = findNearestCue(anchorSpeech, baseAligned, 12000);
+      if (nearest) {
+        buckets[q].push(nearest.start - baseAligned);
+      }
+    }
+
+    for (let q = 0; q < 4; q++) {
+      if (buckets[q].length >= 4) {
+        const localShift = Math.round(median(buckets[q]));
+        if (Math.abs(localShift) >= 350 && Math.abs(localShift) <= 12000) {
+          segOffsets[q] = localShift;
+        }
+      }
+    }
+  }
+
+  // 4. Score final alignment across all spoken cues after global + act corrections
   let overlapPoints = 0;
   for (const tCue of targetSpeech) {
-    const alignedStart = tCue.start * scale + offsetMs;
+    const q = Math.min(3, Math.floor(((tCue.start - firstTime) / durationMs) * 4));
+    const alignedStart = tCue.start * scale + offsetMs + segOffsets[q];
     const nearest = findNearestCue(anchorSpeech, alignedStart, 2000);
     if (nearest) {
       const diff = Math.abs(alignedStart - nearest.start);
       if (diff <= 350) overlapPoints += 1.0;
-      else if (diff <= 800) overlapPoints += 0.55;
-      else if (diff <= 1400) overlapPoints += 0.2;
+      else if (diff <= 800) overlapPoints += 0.6;
+      else if (diff <= 1400) overlapPoints += 0.25;
     }
   }
 
   const overlapRatio = overlapPoints / targetSpeech.length;
-  const consistencyRatio = Math.max(0, 1 - Math.abs(lateMedianResidual) / 4000);
   const sourceBonus = hasHash
     ? 1.0
     : streamProfile.cut && targetProfile.cut === streamProfile.cut
     ? 0.96
-    : 0.88;
+    : 0.9;
 
-  const rawScore = (overlapRatio * 0.7 + consistencyRatio * 0.2 + sourceBonus * 0.1) * 100;
+  const rawScore = (overlapRatio * 0.88 + sourceBonus * 0.12) * 100;
   const accuracy = Math.max(48, Math.min(99, Math.round(rawScore)));
 
-  return { offsetMs, scale, accuracy };
+  return { offsetMs, scale, segOffsets, accuracy };
 }
 
 function findNearestCue(sortedCues, targetTime, maxWindowMs) {
@@ -618,6 +749,11 @@ async function handleVttDelivery(request, url, ctx) {
   const src = url.searchParams.get("src");
   const offset = parseFloat(url.searchParams.get("offset") || "0") || 0;
   const scale = parseFloat(url.searchParams.get("scale") || "1") || 1;
+  const topPos = url.searchParams.get("pos") === "top";
+  const segRaw = url.searchParams.get("seg");
+  const segOffsets = segRaw
+    ? segRaw.split(",").map((n) => parseInt(n, 10) || 0)
+    : [0, 0, 0, 0];
 
   if (!src || !isValidHttpUrl(src)) {
     return new Response("WEBVTT\n\n", {
@@ -637,14 +773,26 @@ async function handleVttDelivery(request, url, ctx) {
   const cues = parseSRT(srtText);
   const vttLines = ["WEBVTT", ""];
 
-  for (let i = 0; i < cues.length; i++) {
-    const c = cues[i];
-    const newStart = Math.max(0, Math.round(c.start * scale + offset));
-    const newEnd = Math.max(newStart + 250, Math.round(c.end * scale + offset));
+  if (cues.length > 0) {
+    const firstTime = cues[0].start;
+    const lastTime = cues[cues.length - 1].start;
+    const durationMs = Math.max(1, lastTime - firstTime);
 
-    vttLines.push(`${formatVttTime(newStart)} --> ${formatVttTime(newEnd)}`);
-    vttLines.push(c.text);
-    vttLines.push("");
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (c.isWatermark) continue; // Strip promo spam cues
+
+      const q = Math.min(3, Math.floor(((c.start - firstTime) / durationMs) * 4));
+      const actShift = segOffsets[q] || 0;
+
+      const newStart = Math.max(0, Math.round(c.start * scale + offset + actShift));
+      const newEnd = Math.max(newStart + 250, Math.round(c.end * scale + offset + actShift));
+      const cueSettings = topPos ? " line:10%" : "";
+
+      vttLines.push(`${formatVttTime(newStart)} --> ${formatVttTime(newEnd)}${cueSettings}`);
+      vttLines.push(c.text);
+      vttLines.push("");
+    }
   }
 
   const response = new Response(vttLines.join("\n"), {
@@ -722,18 +870,21 @@ function formatVttTime(ms) {
 }
 
 async function fetchSrtText(srtUrl) {
-  const res = await fetchWithTimeout(srtUrl, 4500);
+  const res = await fetchWithTimeout(srtUrl, 4200, { Accept: "text/plain, */*" });
   if (!res || !res.ok) return null;
   return await res.text();
 }
 
-async function fetchWithTimeout(resource, timeoutMs) {
+async function fetchWithTimeout(resource, timeoutMs, extraHeaders = {}) {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(resource, {
       signal: controller.signal,
-      headers: { "User-Agent": "SubAutomatic/1.2 (Stremio Addon)" }
+      headers: {
+        "User-Agent": "SubAutomatic/2.0 (Stremio Addon)",
+        ...extraHeaders
+      }
     });
   } catch {
     return null;
@@ -1066,7 +1217,7 @@ function renderConfigPage(initialCfg) {
 
     .toggles-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 7px;
       margin-bottom: 18px;
     }
@@ -1076,12 +1227,11 @@ function renderConfigPage(initialCfg) {
       background: var(--row-bg);
       color: var(--ink);
       border-radius: 14px;
-      padding: 10px 8px;
+      padding: 10px 10px;
       cursor: pointer;
       display: flex;
-      flex-direction: column;
       align-items: center;
-      gap: 4px;
+      justify-content: space-between;
       transition: all 0.16s ease;
     }
 
@@ -1092,7 +1242,7 @@ function renderConfigPage(initialCfg) {
     }
 
     .toggle-pill span {
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       letter-spacing: -0.01em;
     }
@@ -1202,7 +1352,7 @@ function renderConfigPage(initialCfg) {
       </div>
       <div class="mode-badge">
         <span class="pulse"></span>
-        <span>NO-KEY · EDGE</span>
+        <span>3 SOURCES · EDGE</span>
       </div>
     </div>
 
@@ -1210,7 +1360,7 @@ function renderConfigPage(initialCfg) {
       <div class="hero-num" id="heroCount">03<span>LANG</span></div>
       <div class="hero-sub">
         <div class="hero-label">Auto-Sync<br />Subtitle Engine</div>
-        <div class="hero-caption">CONSENSUS + FPS LOCK</div>
+        <div class="hero-caption">4-ACT + FPS LOCK</div>
         <div class="dot-matrix" aria-hidden="true">
           <i></i><i class="on"></i><i class="on"></i><i></i><i></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i><i class="on"></i><i></i>
           <i class="on"></i><i class="on"></i><i class="hot"></i><i class="on"></i><i></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i class="on"></i><i class="on"></i>
@@ -1241,6 +1391,10 @@ function renderConfigPage(initialCfg) {
         <span>SDH Subs</span>
         <small>${initialCfg.sdh ? "INCLUDED" : "EXCLUDED"}</small>
       </button>
+      <button type="button" class="toggle-pill ${initialCfg.topPos ? "active" : ""}" id="togglePos">
+        <span>Position</span>
+        <small>${initialCfg.topPos ? "TOP 10%" : "BOTTOM"}</small>
+      </button>
     </div>
 
     <div class="url-box" id="manifestPreview"></div>
@@ -1270,7 +1424,8 @@ function renderConfigPage(initialCfg) {
       langs: ${JSON.stringify(initialCfg.langs)},
       backup: ${JSON.stringify(initialCfg.backup)},
       fpsFix: ${JSON.stringify(initialCfg.fpsFix)},
-      sdh: ${JSON.stringify(initialCfg.sdh)}
+      sdh: ${JSON.stringify(initialCfg.sdh)},
+      topPos: ${JSON.stringify(initialCfg.topPos)}
     };
 
     const langRows = document.querySelectorAll('.lang-row');
@@ -1280,6 +1435,7 @@ function renderConfigPage(initialCfg) {
     const toggleBackup = document.getElementById('toggleBackup');
     const toggleFps = document.getElementById('toggleFps');
     const toggleSdh = document.getElementById('toggleSdh');
+    const togglePos = document.getElementById('togglePos');
     const toast = document.getElementById('toast');
 
     function encodeCfg() {
@@ -1312,6 +1468,9 @@ function renderConfigPage(initialCfg) {
       toggleSdh.classList.toggle('active', state.sdh);
       toggleSdh.querySelector('small').textContent = state.sdh ? 'INCLUDED' : 'EXCLUDED';
 
+      togglePos.classList.toggle('active', state.topPos);
+      togglePos.querySelector('small').textContent = state.topPos ? 'TOP 10%' : 'BOTTOM';
+
       manifestPreview.textContent = getManifestUrl();
     }
 
@@ -1343,6 +1502,11 @@ function renderConfigPage(initialCfg) {
       syncUI();
     });
 
+    togglePos.addEventListener('click', () => {
+      state.topPos = !state.topPos;
+      syncUI();
+    });
+
     document.getElementById('installBtn').addEventListener('click', () => {
       const stremioUrl = getManifestUrl().replace(/^https?:\\/\\//, 'stremio://');
       window.location.href = stremioUrl;
@@ -1368,6 +1532,7 @@ function renderConfigPage(initialCfg) {
       state.backup = true;
       state.fpsFix = true;
       state.sdh = false;
+      state.topPos = false;
       syncUI();
     });
 
