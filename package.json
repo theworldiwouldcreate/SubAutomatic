@@ -1,0 +1,13 @@
+{
+  "name": "subautomatic",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-key auto-syncing Stremio subtitle add-on with accuracy scoring",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  }
+}
