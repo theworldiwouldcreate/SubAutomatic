@@ -1,7 +1,7 @@
 /**
- * SubAutomatic v3.0 — Dialogue-Matched Linear Regression Auto-Sync Add-on
+ * SubAutomatic v4.1 — Silent Background Auto-Sync + Optional Word-Spotlight Lyric Mode
+ * Languages: English, Telugu, Hindi, Tamil
  * Sources: OpenSubtitles v3 + OpenSubtitles Mirror + Gestdown (Addic7ed)
- * Works across Stremio, Nuvio, Cinopsys, Vidi, and Omni.
  */
 
 const OPENSUBS_V3_BASE = "https://opensubtitles-v3.strem.io";
@@ -12,17 +12,13 @@ const LANGUAGES = [
   { code: "eng", aliases: ["eng", "en"], gestdown: "English", name: "English", region: "GLOBAL · DEFAULT" },
   { code: "tel", aliases: ["tel", "te"], gestdown: "Telugu", name: "Telugu", region: "INDIA · SOUTH" },
   { code: "hin", aliases: ["hin", "hi"], gestdown: "Hindi", name: "Hindi", region: "INDIA · NORTH" },
-  { code: "tam", aliases: ["tam", "ta"], gestdown: "Tamil", name: "Tamil", region: "INDIA · SOUTH" },
-  { code: "spa", aliases: ["spa", "es"], gestdown: "Spanish", name: "Spanish", region: "GLOBAL · LATAM" },
-  { code: "fre", aliases: ["fre", "fra", "fr"], gestdown: "French", name: "French", region: "EUROPE · FR" },
-  { code: "ger", aliases: ["ger", "deu", "de"], gestdown: "German", name: "German", region: "EUROPE · DE" },
-  { code: "kor", aliases: ["kor", "ko"], gestdown: "Korean", name: "Korean", region: "ASIA · KR" }
+  { code: "tam", aliases: ["tam", "ta"], gestdown: "Tamil", name: "Tamil", region: "INDIA · SOUTH" }
 ];
 
 const DEFAULT_CONFIG = {
-  langs: ["eng", "tel", "hin"],
+  lyricMode: false,
+  langs: ["eng", "tel"],
   backup: true,
-  fpsFix: true,
   sdh: false,
   topPos: false
 };
@@ -102,7 +98,7 @@ export default {
         return await handleSubtitles(url, type, decodeURIComponent(rawId), extra, cfg);
       }
 
-      // 4. Shifted WebVTT Delivery Endpoint
+      // 4. Shifted / Animated WebVTT Delivery Endpoint
       if (pathname === "/sub.vtt") {
         return await handleVttDelivery(request, url, ctx);
       }
@@ -115,7 +111,7 @@ export default {
 };
 
 /* -------------------------------------------------------------------------- */
-/*  Config Encoding & Manifest                                                */
+/*  Config Encoding & Separate Manifest Generation                            */
 /* -------------------------------------------------------------------------- */
 
 function decodeConfig(encoded) {
@@ -128,9 +124,9 @@ function decodeConfig(encoded) {
       : DEFAULT_CONFIG.langs;
 
     return {
+      lyricMode: Boolean(parsed.lyricMode),
       langs: langs.length > 0 ? langs : ["eng"],
       backup: parsed.backup !== false,
-      fpsFix: parsed.fpsFix !== false,
       sdh: Boolean(parsed.sdh),
       topPos: Boolean(parsed.topPos)
     };
@@ -145,11 +141,38 @@ function buildManifest(cfg) {
     .filter(Boolean)
     .join(", ");
 
+  if (cfg.lyricMode) {
+    return {
+      id: "community.subautomatic.lyrics",
+      version: "4.1.0",
+      name: "SubAutomatic Lyrics",
+      description: `Word-by-word spotlight animated synced subtitles (${activeNames})`,
+      resources: [
+        {
+          name: "subtitles",
+          types: ["movie", "series"],
+          idPrefixes: ["tt"],
+          extra: [
+            { name: "videoHash", isRequired: false },
+            { name: "videoSize", isRequired: false },
+            { name: "filename", isRequired: false }
+          ]
+        }
+      ],
+      types: ["movie", "series"],
+      catalogs: [],
+      behaviorHints: {
+        configurable: true,
+        configurationRequired: false
+      }
+    };
+  }
+
   return {
     id: "community.subautomatic.autosync",
-    version: "3.0.0",
+    version: "4.1.0",
     name: "SubAutomatic",
-    description: `Dialogue-matched linear regression auto-sync (${activeNames})`,
+    description: `Precision background auto-syncing subtitles (${activeNames})`,
     resources: [
       {
         name: "subtitles",
@@ -262,7 +285,7 @@ async function fetchGestdownSeries(id, targetLangCodes) {
   const showUuid = showData?.shows?.[0]?.id;
   if (!showUuid) return [];
 
-  const codesToQuery = new Set(["eng", ...targetLangCodes.slice(0, 2)]);
+  const codesToQuery = new Set(["eng", ...targetLangCodes]);
   const results = [];
 
   await Promise.all(
@@ -303,7 +326,7 @@ async function fetchGestdownSeries(id, targetLangCodes) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Core Pipeline: Master Election + Word-Matched Regression Sync             */
+/*  Core Pipeline: Streaming WEB-DL Master Lock + Silent Word Regression      */
 /* -------------------------------------------------------------------------- */
 
 async function handleSubtitles(url, type, id, extra, cfg) {
@@ -336,7 +359,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
   const engRefs = normalized
     .filter((s) => s.langObj && s.langObj.code === "eng")
     .sort((a, b) => scoreCandidateMatch(b, streamProfile) - scoreCandidateMatch(a, streamProfile))
-    .slice(0, 9);
+    .slice(0, 10);
 
   // 2. Gather target candidates per configured language
   const targetsByLang = new Map();
@@ -351,22 +374,22 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     if (pool.length === 0) continue;
 
     pool.sort((a, b) => scoreCandidateMatch(b, streamProfile) - scoreCandidateMatch(a, streamProfile));
-    const topCandidates = pool.slice(0, 9);
+    const topCandidates = pool.slice(0, 10);
     targetsByLang.set(code, topCandidates);
     for (const c of topCandidates) urlsToFetch.add(c.url);
   }
 
   if (engRefs.length === 0) {
-    for (const s of normalized.slice(0, 7)) {
+    for (const s of normalized.slice(0, 8)) {
       urlsToFetch.add(s.url);
     }
   }
 
-  // 3. Download & parse SRT files in parallel (capped at 16 unique files)
+  // 3. Download & parse SRT files in parallel (capped at 18 unique files)
   const cueMap = new Map();
   const sdhContentMap = new Map();
   const fingerprintMap = new Map();
-  const fetchList = [...urlsToFetch].slice(0, 16);
+  const fetchList = [...urlsToFetch].slice(0, 18);
 
   await Promise.all(
     fetchList.map(async (srtUrl) => {
@@ -382,9 +405,9 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     })
   );
 
-  // 4. Elect True 23.976fps WEB-DL Master Reference (rejects 25fps fast rips as master)
+  // 4. Elect True Streaming (WEB-DL / 23.976fps) Master Reference
   const uniqueEngRefs = deduplicateByFingerprint(
-    (engRefs.length > 0 ? engRefs : normalized.slice(0, 7)).filter((r) => cueMap.has(r.url)),
+    (engRefs.length > 0 ? engRefs : normalized.slice(0, 8)).filter((r) => cueMap.has(r.url)),
     fingerprintMap
   );
   const masterRef = electTrueStreamingMaster(uniqueEngRefs, cueMap, streamProfile);
@@ -393,6 +416,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
 
   const origin = url.origin;
   const outputSubtitles = [];
+  const addonLabel = cfg.lyricMode ? "SubAutomatic Lyrics" : "SubAutomatic";
 
   for (const code of cfg.langs) {
     const langObj = LANGUAGES.find((l) => l.code === code);
@@ -412,41 +436,37 @@ async function handleSubtitles(url, type, id, extra, cfg) {
         const baseAcc = extra.videoHash
           ? 99
           : masterRef && masterRef.peersAligned >= 2
-          ? 97
+          ? 98
           : streamProfile.cut
-          ? 95
-          : 93;
+          ? 96
+          : 95;
         syncResult = {
           offsetMs: 0,
           scale: 1,
           segOffsets: [0, 0, 0, 0],
           accuracy: baseAcc,
-          method: "Master"
+          isMaster: true
         };
       } else if (code === "eng" && masterIndex) {
-        // Same-language: exact word-matched linear regression + act refinement
         syncResult = computeWordMatchedSync(
           masterCues,
           masterIndex,
           targetCues,
-          cfg.fpsFix,
           Boolean(extra.videoHash)
         );
       } else {
-        // Cross-language: dialogue-span + cadence regression against 23.976fps master
         syncResult = computeCrossLanguageSync(
           masterCues,
           targetCues,
           streamProfile,
-          target.profile,
-          cfg.fpsFix
+          target.profile
         );
       }
 
       evaluated.push({ target, syncResult, detectedSdh });
     }
 
-    // Sort: non-SDH first (when SDH disabled), then highest true accuracy first
+    // Sort: non-SDH first (unless SDH enabled), then highest accuracy first
     evaluated.sort((a, b) => {
       if (!cfg.sdh && a.detectedSdh !== b.detectedSdh) {
         return a.detectedSdh ? 1 : -1;
@@ -454,9 +474,9 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       return b.syncResult.accuracy - a.syncResult.accuracy;
     });
 
-    // Keep only high-accuracy (88%+) tracks whenever at least 2 exist
-    const strongPool = evaluated.filter((e) => e.syncResult.accuracy >= 88);
-    const selectionPool = strongPool.length >= 2 ? strongPool : evaluated;
+    // Only keep 90%+ tracks whenever at least 2 exist
+    const topPool = evaluated.filter((e) => e.syncResult.accuracy >= 90);
+    const selectionPool = topPool.length >= 2 ? topPool : evaluated;
 
     let trackNum = 1;
     for (const { target, syncResult, detectedSdh } of selectionPool) {
@@ -464,48 +484,43 @@ async function handleSubtitles(url, type, id, extra, cfg) {
 
       const offsetSec = (syncResult.offsetMs / 1000).toFixed(1);
       const sign = syncResult.offsetMs >= 0 ? "+" : "";
-      const hasSpeedFix = Math.abs(syncResult.scale - 1) >= 0.0005;
-      const hasActFix = syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
-      const isCleanOriginal =
-        Math.abs(syncResult.offsetMs) < 250 && !hasSpeedFix && !hasActFix;
+      const hasShift =
+        Math.abs(syncResult.offsetMs) >= 250 ||
+        Math.abs(syncResult.scale - 1) >= 0.0005 ||
+        syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
 
-      let actionTag;
-      if (syncResult.method === "Master") {
-        actionTag = "Master Sync";
-      } else if (isCleanOriginal) {
-        actionTag = "Verified";
-      } else if (hasSpeedFix) {
-        const fpsHint = syncResult.scale > 1.02 ? "25→24fps" : "FPS-Locked";
-        actionTag = `${fpsHint} (${sign}${offsetSec}s)`;
-      } else if (hasActFix && Math.abs(syncResult.offsetMs) < 250) {
-        actionTag = "Act-Synced";
-      } else {
-        actionTag = `${sign}${offsetSec}s`;
-      }
+      const syncTag = syncResult.isMaster
+        ? "Synced"
+        : hasShift
+        ? `Auto-Synced (${sign}${offsetSec}s)`
+        : "Verified";
 
-      const warnPrefix = syncResult.accuracy < 80 ? "⚠ " : "";
+      const modeTag = cfg.lyricMode ? `Spotlight · ${syncTag}` : syncTag;
       const sdhTag = detectedSdh ? " [SDH]" : "";
-      const statusBadge = `${warnPrefix}${syncResult.accuracy}% · ${actionTag} · ${target.source}`;
+      const badge = `${syncResult.accuracy}% · ${modeTag} · ${target.source}`;
 
+      const hasActFix = syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
       const segParam = hasActFix ? `&seg=${syncResult.segOffsets.join(",")}` : "";
       const posParam = cfg.topPos ? "&pos=top" : "";
+      const lyricParam = cfg.lyricMode ? "&lyric=1" : "";
+
       const syncedVttUrl = `${origin}/sub.vtt?src=${encodeURIComponent(
         target.url
       )}&offset=${Math.round(syncResult.offsetMs)}&scale=${syncResult.scale.toFixed(
         6
-      )}${segParam}${posParam}`;
+      )}${segParam}${posParam}${lyricParam}`;
 
       outputSubtitles.push({
-        id: `SubAutomatic #${trackNum} · ${statusBadge}${sdhTag}`,
+        id: `${addonLabel} #${trackNum} · ${badge}${sdhTag}`,
         url: syncedVttUrl,
-        lang: `${langObj.name}${sdhTag} · SubAutomatic #${trackNum} (${statusBadge})`
+        lang: `${langObj.name}${sdhTag} · ${addonLabel} #${trackNum} (${badge})`
       });
 
       trackNum++;
     }
 
-    // Optional untouched Original Raw backup at the bottom
-    if (cfg.backup && evaluated.length > 0) {
+    // Optional untouched Original Raw backup at the bottom (standard mode only)
+    if (cfg.backup && !cfg.lyricMode && evaluated.length > 0) {
       const bestRaw = evaluated[0].target;
       const posParam = cfg.topPos ? "&pos=top" : "";
       const origVttUrl = `${origin}/sub.vtt?src=${encodeURIComponent(
@@ -523,7 +538,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  True 23.976fps Streaming Master Election                                  */
+/*  True Streaming WEB-DL Master Election                                     */
 /* -------------------------------------------------------------------------- */
 
 function electTrueStreamingMaster(candidates, cueMap, streamProfile) {
@@ -542,7 +557,7 @@ function electTrueStreamingMaster(candidates, cueMap, streamProfile) {
     const cuesA = cueMap.get(candA.url);
     const idxA = indices.get(candA.url);
     let peersAligned = 1;
-    let fastPalPenalty = 0;
+    let earlyCutPenalty = 0;
 
     for (const candB of candidates) {
       if (candA.url === candB.url) continue;
@@ -550,20 +565,30 @@ function electTrueStreamingMaster(candidates, cueMap, streamProfile) {
       const pairs = findWordMatchedPairs(cuesA, idxA, cuesB);
       if (pairs.length < 6) continue;
 
-      const fit = fitLinearSync(pairs, true);
-      // If candB needs to be stretched >1.03x to match candA, candA is 23.976fps and candB is 25fps (good!)
-      // If candB needs to be shrunk <0.97x to match candA, candA is a fast 25fps PAL rip (penalize heavily!)
+      const fit = fitLinearSync(pairs);
+
       if (fit.scale < 0.975) {
-        fastPalPenalty += 90;
+        earlyCutPenalty += 120;
       } else if (fit.scale > 1.025) {
         peersAligned += 1;
       } else if (Math.abs(fit.offsetMs) <= 450) {
         peersAligned += 1;
+      } else if (fit.offsetMs < -2000 && candB.profile.cut === "WEB") {
+        earlyCutPenalty += 85;
       }
     }
 
+    let cutBonus = 0;
+    if (streamProfile.cut) {
+      cutBonus = candA.profile.cut === streamProfile.cut ? 75 : -25;
+    } else {
+      if (candA.profile.cut === "WEB") cutBonus = 70;
+      else if (candA.profile.cut === "BLURAY") cutBonus = 25;
+      else if (candA.profile.cut === "HDTV" || candA.profile.cut === "DVD") cutBonus = -35;
+    }
+
     const totalScore =
-      peersAligned * 45 + scoreCandidateMatch(candA, streamProfile) - fastPalPenalty;
+      peersAligned * 45 + scoreCandidateMatch(candA, streamProfile) + cutBonus - earlyCutPenalty;
 
     if (totalScore > bestScore) {
       bestScore = totalScore;
@@ -588,12 +613,10 @@ function tokenizeDialogue(text) {
     .toLowerCase()
     .replace(/[^a-z\s']/g, " ");
 
-  const tokens = clean
+  return clean
     .split(/\s+/)
     .map((w) => w.replace(/^'+|'+$/g, ""))
     .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
-
-  return tokens;
 }
 
 function buildWordIndex(cues) {
@@ -629,12 +652,11 @@ function findWordMatchedPairs(masterCues, masterIndex, targetCues) {
     const tSet = new Set(tokenizeDialogue(tSpeech[ti].text));
     if (tSet.size < 2) continue;
 
-    // Gather candidate master cue indices sharing at least one 4+ letter word
     const candidateIndices = new Set();
     for (const w of tSet) {
       if (w.length < 4) continue;
       const hits = wordToIndices.get(w);
-      if (!hits || hits.length > 18) continue; // Skip overly repeated catchphrases
+      if (!hits || hits.length > 18) continue;
       for (const idx of hits) candidateIndices.add(idx);
     }
 
@@ -656,7 +678,10 @@ function findWordMatchedPairs(masterCues, masterIndex, targetCues) {
       const union = tSet.size + mSet.size - inter;
       const sim = union > 0 ? inter / union : 0;
 
-      if (sim >= 0.55 && (sim > bestSim + 0.05 || (Math.abs(sim - bestSim) <= 0.05 && timeDiff < bestTimeDiff))) {
+      if (
+        sim >= 0.55 &&
+        (sim > bestSim + 0.05 || (Math.abs(sim - bestSim) <= 0.05 && timeDiff < bestTimeDiff))
+      ) {
         bestSim = sim;
         bestIdx = mi;
         bestTimeDiff = timeDiff;
@@ -675,11 +700,10 @@ function findWordMatchedPairs(masterCues, masterIndex, targetCues) {
   return pairs;
 }
 
-function fitLinearSync(pairs, allowFpsFix) {
+function fitLinearSync(pairs) {
   const rawDeltas = pairs.map((p) => p.tMaster - p.tTarget);
   const medDelta = median(rawDeltas);
 
-  // Filter out false-positive repeated line matches > 15s away from median slope
   const inliers = pairs.filter((p) => Math.abs(p.tMaster - p.tTarget - medDelta) <= 15000);
   if (inliers.length < 5) {
     return { offsetMs: medDelta, scale: 1.0, inliers: pairs };
@@ -706,8 +730,7 @@ function fitLinearSync(pairs, allowFpsFix) {
   let scale = den > 0 ? num / den : 1.0;
   let offsetMs = meanY - scale * meanX;
 
-  // Enforce realistic FPS bounds (23.976 <-> 25fps is ~0.959 to 1.043)
-  if (!allowFpsFix || Math.abs(scale - 1) < 0.0004 || scale < 0.95 || scale > 1.05) {
+  if (Math.abs(scale - 1) < 0.0004 || scale < 0.95 || scale > 1.05) {
     scale = 1.0;
     offsetMs = median(inliers.map((p) => p.tMaster - p.tTarget));
   }
@@ -720,21 +743,19 @@ function fitLinearSync(pairs, allowFpsFix) {
   return { offsetMs, scale, inliers };
 }
 
-function computeWordMatchedSync(masterCues, masterIndex, targetCues, allowFpsFix, hasHash) {
+function computeWordMatchedSync(masterCues, masterIndex, targetCues, hasHash) {
   const pairs = findWordMatchedPairs(masterCues, masterIndex, targetCues);
 
-  // Fallback if dialogue texts differ heavily (e.g. heavily paraphrased dub script)
   if (pairs.length < 6) {
-    return computeCrossLanguageSync(masterCues, targetCues, { cut: null }, { cut: null }, allowFpsFix);
+    return computeCrossLanguageSync(masterCues, targetCues, { cut: null }, { cut: null });
   }
 
-  const { offsetMs, scale, inliers } = fitLinearSync(pairs, allowFpsFix);
+  const { offsetMs, scale, inliers } = fitLinearSync(pairs);
   const tSpeech = targetCues.filter((c) => !c.isWatermark);
   const firstTime = tSpeech[0].start;
   const lastTime = tSpeech[tSpeech.length - 1].start;
   const durationMs = Math.max(1, lastTime - firstTime);
 
-  // Optional 4-Act local refinement on word-matched inliers (for mid-episode commercial breaks)
   const segOffsets = [0, 0, 0, 0];
   if (inliers.length >= 20) {
     const buckets = [[], [], [], []];
@@ -754,7 +775,6 @@ function computeWordMatchedSync(masterCues, masterIndex, targetCues, allowFpsFix
     }
   }
 
-  // Honest millisecond-error accuracy across all word-matched dialogue pairs
   let points = 0;
   for (const p of inliers) {
     const q = Math.min(3, Math.floor(((p.tTarget - firstTime) / durationMs) * 4));
@@ -776,23 +796,22 @@ function computeWordMatchedSync(masterCues, masterIndex, targetCues, allowFpsFix
     scale,
     segOffsets,
     accuracy,
-    method: "WordRegression"
+    isMaster: false
   };
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Cross-Language Cadence & Span Alignment (Telugu/Hindi/Tamil/etc.)         */
+/*  Cross-Language Cadence & Span Alignment (Telugu / Hindi / Tamil)          */
 /* -------------------------------------------------------------------------- */
 
-function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetProfile, allowFpsFix) {
+function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetProfile) {
   const mSpeech = masterCues.filter((c) => !c.isWatermark);
   const tSpeech = targetCues.filter((c) => !c.isWatermark);
 
   if (mSpeech.length < 5 || tSpeech.length < 5) {
-    return { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: 78, method: "Fallback" };
+    return { offsetMs: 0, scale: 1, segOffsets: [0, 0, 0, 0], accuracy: 80, isMaster: false };
   }
 
-  // Compare spoken dialogue span between master and target to catch 25fps vs 23.976fps
   const mStart = mSpeech[0].start;
   const mEnd = mSpeech[mSpeech.length - 1].start;
   const tStart = tSpeech[0].start;
@@ -802,14 +821,13 @@ function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetP
   const tSpan = tEnd - tStart;
   let scale = 1.0;
 
-  if (allowFpsFix && mSpan > 600000 && tSpan > 600000) {
+  if (mSpan > 600000 && tSpan > 600000) {
     const ratio = mSpan / tSpan;
     if (Math.abs(ratio - 1) >= 0.004 && ratio >= 0.952 && ratio <= 1.048) {
       scale = ratio;
     }
   }
 
-  // Find median start offset across first 25 cues after applying scale
   const earlyDeltas = [];
   for (const tCue of tSpeech.slice(0, 25)) {
     const scaledStart = tCue.start * scale;
@@ -825,7 +843,6 @@ function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetP
     scale = 1.0;
   }
 
-  // 4-Act local cadence refinement
   const segOffsets = [0, 0, 0, 0];
   const durationMs = Math.max(1, tSpan);
   if (tSpeech.length >= 24) {
@@ -864,9 +881,9 @@ function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetP
 
   const ratioScore = overlapPoints / tSpeech.length;
   const cutBonus = streamProfile.cut && targetProfile.cut === streamProfile.cut ? 0.06 : 0.03;
-  const accuracy = Math.max(50, Math.min(96, Math.round((ratioScore * 0.9 + cutBonus) * 100)));
+  const accuracy = Math.max(50, Math.min(97, Math.round((ratioScore * 0.9 + cutBonus) * 100)));
 
-  return { offsetMs, scale, segOffsets, accuracy, method: "CadenceSync" };
+  return { offsetMs, scale, segOffsets, accuracy, isMaster: false };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -909,11 +926,17 @@ function detectSdhFromCues(cues) {
 function extractReleaseProfile(text) {
   const upper = (text || "").toUpperCase();
   let cut = null;
-  if (/WEB[-_. ]?DL|WEBRIP|AMZN|NF\b|DSNP|HMAX|ATVP|HULU/.test(upper)) cut = "WEB";
-  else if (/BLU[-_. ]?RAY|BDRIP|BRRIP|REMUX/.test(upper)) cut = "BLURAY";
-  else if (/HDTV|PDTV/.test(upper)) cut = "HDTV";
-  else if (/DVDRIP|DVD/.test(upper)) cut = "DVD";
-  else if (/HDCAM|CAMRIP|\bCAM\b|\bTS\b|TELESYNC/.test(upper)) cut = "CAM";
+  if (/WEB[-_. ]?DL|WEBRIP|AMZN|NF\b|DSNP|HMAX|ATVP|HULU|FLUX|NTB|SMURF|TEPES/.test(upper)) {
+    cut = "WEB";
+  } else if (/BLU[-_. ]?RAY|BDRIP|BRRIP|REMUX/.test(upper)) {
+    cut = "BLURAY";
+  } else if (/HDTV|PDTV|LOL\b|DIMENSION|2HD/.test(upper)) {
+    cut = "HDTV";
+  } else if (/DVDRIP|DVD|FOV\b|SAINTS/.test(upper)) {
+    cut = "DVD";
+  } else if (/HDCAM|CAMRIP|\bCAM\b|\bTS\b|TELESYNC/.test(upper)) {
+    cut = "CAM";
+  }
 
   const groupMatch = upper.match(/-([A-Z0-9]{2,12})(?:\.[A-Z0-9]{2,4})?$/);
   const group = groupMatch ? groupMatch[1] : null;
@@ -932,19 +955,20 @@ function matchLanguage(rawLang) {
 
 function scoreCandidateMatch(sub, streamProfile) {
   let score = 100 - sub.index;
-  if (sub.source === "Addic7ed") score += 20;
   if (!sub.isSdh) score += 10;
 
   if (streamProfile.group && sub.profile.group === streamProfile.group) {
-    score += 45;
+    score += 50;
   }
   if (streamProfile.cut) {
-    if (sub.profile.cut === streamProfile.cut) score += 30;
-    else if (sub.profile.cut && sub.profile.cut !== streamProfile.cut) score -= 18;
+    if (sub.profile.cut === streamProfile.cut) score += 45;
+    else if (sub.profile.cut && sub.profile.cut !== streamProfile.cut) score -= 22;
   } else {
-    if (sub.profile.cut === "WEB") score += 22;
-    if (sub.profile.cut === "CAM") score -= 40;
+    if (sub.profile.cut === "WEB") score += 45;
+    else if (sub.profile.cut === "HDTV" || sub.profile.cut === "DVD") score -= 18;
+    else if (sub.profile.cut === "CAM") score -= 50;
   }
+  if (sub.source === "Addic7ed") score += 12;
   return score;
 }
 
@@ -978,7 +1002,7 @@ function median(arr) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  SRT Parser & Edge-Cached WebVTT Delivery                                  */
+/*  SRT Parser, Word-Spotlight Generator & Edge-Cached WebVTT Delivery        */
 /* -------------------------------------------------------------------------- */
 
 async function handleVttDelivery(request, url, ctx) {
@@ -990,6 +1014,7 @@ async function handleVttDelivery(request, url, ctx) {
   const offset = parseFloat(url.searchParams.get("offset") || "0") || 0;
   const scale = parseFloat(url.searchParams.get("scale") || "1") || 1;
   const topPos = url.searchParams.get("pos") === "top";
+  const lyricMode = url.searchParams.get("lyric") === "1";
   const segRaw = url.searchParams.get("seg");
   const segOffsets = segRaw
     ? segRaw.split(",").map((n) => parseInt(n, 10) || 0)
@@ -1010,7 +1035,7 @@ async function handleVttDelivery(request, url, ctx) {
     });
   }
 
-  const cues = parseSRT(srtText);
+  const cues = parseSRT(srtText).filter((c) => !c.isWatermark);
   const vttLines = ["WEBVTT", ""];
 
   if (cues.length > 0) {
@@ -1018,20 +1043,37 @@ async function handleVttDelivery(request, url, ctx) {
     const lastTime = cues[cues.length - 1].start;
     const durationMs = Math.max(1, lastTime - firstTime);
 
-    for (let i = 0; i < cues.length; i++) {
-      const c = cues[i];
-      if (c.isWatermark) continue;
-
+    // Pre-compute aligned timestamps so adjacent cues never overlap
+    const aligned = cues.map((c) => {
       const q = Math.min(3, Math.floor(((c.start - firstTime) / durationMs) * 4));
       const actShift = segOffsets[q] || 0;
+      const start = Math.max(0, Math.round(c.start * scale + offset + actShift));
+      const end = Math.max(start + 250, Math.round(c.end * scale + offset + actShift));
+      return { start, end, text: c.text };
+    });
 
-      const newStart = Math.max(0, Math.round(c.start * scale + offset + actShift));
-      const newEnd = Math.max(newStart + 250, Math.round(c.end * scale + offset + actShift));
+    for (let i = 0; i < aligned.length; i++) {
+      const curr = aligned[i];
+      const next = aligned[i + 1];
+      const safeEnd =
+        next && curr.end > next.start - 20
+          ? Math.max(curr.start + 200, next.start - 20)
+          : curr.end;
       const cueSettings = topPos ? " line:10%" : "";
 
-      vttLines.push(`${formatVttTime(newStart)} --> ${formatVttTime(newEnd)}${cueSettings}`);
-      vttLines.push(c.text);
-      vttLines.push("");
+      if (lyricMode) {
+        const spotlightBlocks = buildWordSpotlightCues(
+          curr.start,
+          safeEnd,
+          curr.text,
+          cueSettings
+        );
+        vttLines.push(...spotlightBlocks);
+      } else {
+        vttLines.push(`${formatVttTime(curr.start)} --> ${formatVttTime(safeEnd)}${cueSettings}`);
+        vttLines.push(curr.text);
+        vttLines.push("");
+      }
     }
   }
 
@@ -1046,6 +1088,97 @@ async function handleVttDelivery(request, url, ctx) {
 
   ctx.waitUntil(cache.put(request, response.clone()));
   return response;
+}
+
+function buildWordSpotlightCues(startMs, endMs, rawText, cueSettings) {
+  const cleanText = rawText.replace(/<[^>]+>/g, "").replace(/\{[^}]+\}/g, "").trim();
+  const totalDuration = endMs - startMs;
+
+  // Keep bracketed SDH tags or ultra-short cues intact
+  if (
+    totalDuration < 450 ||
+    /^\[.*\]$/.test(cleanText) ||
+    /^\(.*\)$/.test(cleanText)
+  ) {
+    return [
+      `${formatVttTime(startMs)} --> ${formatVttTime(endMs)}${cueSettings}`,
+      cleanText,
+      ""
+    ];
+  }
+
+  // Split preserving spaces and newlines
+  const tokens = cleanText.split(/(\s+)/);
+  const wordTokenIndices = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] && !/^\s+$/.test(tokens[i]) && /[\p{L}\p{N}]/u.test(tokens[i])) {
+      wordTokenIndices.push(i);
+    }
+  }
+
+  if (wordTokenIndices.length <= 1) {
+    return [
+      `${formatVttTime(startMs)} --> ${formatVttTime(endMs)}${cueSettings}`,
+      cleanText,
+      ""
+    ];
+  }
+
+  // Group into 2-word steps if sentence is very long so steps never drop below ~140ms
+  const maxSteps = Math.max(2, Math.floor(totalDuration / 145));
+  const groupSize = wordTokenIndices.length > maxSteps ? 2 : 1;
+  const groups = [];
+
+  for (let i = 0; i < wordTokenIndices.length; i += groupSize) {
+    groups.push(wordTokenIndices.slice(i, i + groupSize));
+  }
+
+  // Compute syllable/character + punctuation weights for natural speech pacing
+  const weights = groups.map((grp) => {
+    let w = 0;
+    for (const idx of grp) {
+      const word = tokens[idx];
+      const letters = word.replace(/[^\p{L}\p{N}]/gu, "");
+      w += Math.max(2, letters.length);
+      if (/[,;:]$/.test(word)) w += 2.5;
+      else if (/[.!?…]$/.test(word)) w += 4.0;
+    }
+    return w;
+  });
+
+  const totalWeight = weights.reduce((acc, v) => acc + v, 0) || 1;
+  const out = [];
+  let cursorMs = startMs;
+
+  for (let g = 0; g < groups.length; g++) {
+    const isLast = g === groups.length - 1;
+    const stepMs = isLast
+      ? endMs - cursorMs
+      : Math.max(120, Math.round((weights[g] / totalWeight) * totalDuration));
+    const stepEnd = isLast ? endMs : Math.min(endMs, cursorMs + stepMs);
+
+    if (stepEnd <= cursorMs) break;
+
+    const activeSet = new Set(groups[g]);
+    const rendered = tokens
+      .map((tok, idx) =>
+        activeSet.has(idx)
+          ? `<font color="#FFB800"><b><u>${tok}</u></b></font>`
+          : tok
+      )
+      .join("");
+
+    out.push(`${formatVttTime(cursorMs)} --> ${formatVttTime(stepEnd)}${cueSettings}`);
+    out.push(rendered);
+    out.push("");
+
+    cursorMs = stepEnd;
+  }
+
+  return out.length > 0
+    ? out
+    : [`${formatVttTime(startMs)} --> ${formatVttTime(endMs)}${cueSettings}`, cleanText, ""];
 }
 
 function isValidHttpUrl(rawUrl) {
@@ -1128,7 +1261,7 @@ async function fetchWithTimeout(resource, timeoutMs, extraHeaders = {}) {
     return await fetch(resource, {
       signal: controller.signal,
       headers: {
-        "User-Agent": "SubAutomatic/3.0 (Stremio Addon)",
+        "User-Agent": "SubAutomatic/4.1 (Stremio Addon)",
         ...extraHeaders
       }
     });
@@ -1237,7 +1370,7 @@ function renderConfigPage(initialCfg) {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
 
     .brand-pill {
@@ -1290,8 +1423,8 @@ function renderConfigPage(initialCfg) {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding-bottom: 18px;
-      margin-bottom: 16px;
+      padding-bottom: 16px;
+      margin-bottom: 14px;
       border-bottom: 1px solid var(--border);
     }
 
@@ -1356,6 +1489,56 @@ function renderConfigPage(initialCfg) {
       background: var(--amber);
     }
 
+    /* Separate Add-on Switcher (Standard Sync First, Lyric Mode Optional) */
+    .addon-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+      background: var(--row-bg);
+      padding: 5px;
+      border-radius: 18px;
+      margin-bottom: 16px;
+      border: 1px solid var(--border);
+    }
+
+    .addon-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 14px;
+      padding: 10px 10px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      transition: all 0.16s ease;
+      text-align: left;
+    }
+
+    .addon-tab.active {
+      background: var(--ink);
+      color: #FFFFFF;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+    }
+
+    .addon-tab small {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 9px;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .addon-tab.active small {
+      color: var(--amber);
+    }
+
+    .addon-tab span {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
     .section-head {
       display: flex;
       align-items: center;
@@ -1381,8 +1564,8 @@ function renderConfigPage(initialCfg) {
     .lang-list {
       display: flex;
       flex-direction: column;
-      gap: 7px;
-      margin-bottom: 18px;
+      gap: 8px;
+      margin-bottom: 16px;
     }
 
     .lang-row {
@@ -1391,7 +1574,7 @@ function renderConfigPage(initialCfg) {
       background: var(--row-bg);
       color: var(--ink);
       border-radius: 16px;
-      padding: 11px 16px;
+      padding: 12px 16px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1463,9 +1646,9 @@ function renderConfigPage(initialCfg) {
 
     .toggles-grid {
       display: grid;
-      grid-template-columns: repeat(2, 1fr);
+      grid-template-columns: repeat(3, 1fr);
       gap: 7px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
 
     .toggle-pill {
@@ -1473,11 +1656,12 @@ function renderConfigPage(initialCfg) {
       background: var(--row-bg);
       color: var(--ink);
       border-radius: 14px;
-      padding: 10px 10px;
+      padding: 10px 8px;
       cursor: pointer;
       display: flex;
+      flex-direction: column;
       align-items: center;
-      justify-content: space-between;
+      gap: 4px;
       transition: all 0.16s ease;
     }
 
@@ -1488,7 +1672,7 @@ function renderConfigPage(initialCfg) {
     }
 
     .toggle-pill span {
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       letter-spacing: -0.01em;
     }
@@ -1593,20 +1777,20 @@ function renderConfigPage(initialCfg) {
   <main class="device-card">
     <div class="top-bar">
       <div class="brand-pill">
-        <div class="brand-icon">SA</div>
-        <span class="brand-title">SubAutomatic</span>
+        <div class="brand-icon" id="brandIcon">SA</div>
+        <span class="brand-title" id="brandTitle">SubAutomatic</span>
       </div>
       <div class="mode-badge">
         <span class="pulse"></span>
-        <span>WORD-LOCK · v3</span>
+        <span id="badgeText">AUTO-SYNC · EDGE</span>
       </div>
     </div>
 
     <section class="hero-block">
-      <div class="hero-num" id="heroCount">03<span>LANG</span></div>
+      <div class="hero-num" id="heroCount">02<span>LANG</span></div>
       <div class="hero-sub">
-        <div class="hero-label">Auto-Sync<br />Subtitle Engine</div>
-        <div class="hero-caption">OLS + FPS REGRESSION</div>
+        <div class="hero-label" id="heroLabel">Auto-Sync<br />Subtitle Engine</div>
+        <div class="hero-caption" id="heroCaption">STREAM-LOCKED</div>
         <div class="dot-matrix" aria-hidden="true">
           <i></i><i class="on"></i><i class="on"></i><i></i><i></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i><i class="on"></i><i></i>
           <i class="on"></i><i class="on"></i><i class="hot"></i><i class="on"></i><i></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i class="on"></i><i class="on"></i>
@@ -1615,9 +1799,20 @@ function renderConfigPage(initialCfg) {
       </div>
     </section>
 
+    <div class="addon-switch" role="tablist" aria-label="Add-on Edition">
+      <button type="button" class="addon-tab ${!initialCfg.lyricMode ? "active" : ""}" id="modeSyncBtn">
+        <small>01 · PRIMARY ADD-ON</small>
+        <span>SubAutomatic</span>
+      </button>
+      <button type="button" class="addon-tab ${initialCfg.lyricMode ? "active" : ""}" id="modeLyricBtn">
+        <small>02 · SEPARATE ADD-ON</small>
+        <span>Lyric Spotlight</span>
+      </button>
+    </div>
+
     <div class="section-head">
-      <span class="section-title">Target Languages</span>
-      <span class="section-count" id="activeCountLabel">3 SELECTED</span>
+      <span class="section-title">Languages</span>
+      <span class="section-count" id="activeCountLabel">2 SELECTED</span>
     </div>
 
     <div class="lang-list" id="langList">
@@ -1628,10 +1823,6 @@ function renderConfigPage(initialCfg) {
       <button type="button" class="toggle-pill ${initialCfg.backup ? "active" : ""}" id="toggleBackup">
         <span>Original</span>
         <small>${initialCfg.backup ? "BACKUP ON" : "HIDDEN"}</small>
-      </button>
-      <button type="button" class="toggle-pill ${initialCfg.fpsFix ? "active" : ""}" id="toggleFps">
-        <span>FPS Drift</span>
-        <small>${initialCfg.fpsFix ? "23.9↔25" : "OFF"}</small>
       </button>
       <button type="button" class="toggle-pill ${initialCfg.sdh ? "active" : ""}" id="toggleSdh">
         <span>SDH Subs</span>
@@ -1647,7 +1838,7 @@ function renderConfigPage(initialCfg) {
 
     <div class="dock">
       <button type="button" class="btn-primary" id="installBtn">
-        <span>Install in Stremio</span>
+        <span id="installBtnLabel">Install SubAutomatic</span>
       </button>
       <button type="button" class="btn-circle" id="copyBtn" title="Copy Manifest URL">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1667,9 +1858,9 @@ function renderConfigPage(initialCfg) {
 
   <script>
     const state = {
+      lyricMode: ${JSON.stringify(initialCfg.lyricMode)},
       langs: ${JSON.stringify(initialCfg.langs)},
       backup: ${JSON.stringify(initialCfg.backup)},
-      fpsFix: ${JSON.stringify(initialCfg.fpsFix)},
       sdh: ${JSON.stringify(initialCfg.sdh)},
       topPos: ${JSON.stringify(initialCfg.topPos)}
     };
@@ -1679,9 +1870,16 @@ function renderConfigPage(initialCfg) {
     const activeCountLabel = document.getElementById('activeCountLabel');
     const manifestPreview = document.getElementById('manifestPreview');
     const toggleBackup = document.getElementById('toggleBackup');
-    const toggleFps = document.getElementById('toggleFps');
     const toggleSdh = document.getElementById('toggleSdh');
     const togglePos = document.getElementById('togglePos');
+    const modeSyncBtn = document.getElementById('modeSyncBtn');
+    const modeLyricBtn = document.getElementById('modeLyricBtn');
+    const brandIcon = document.getElementById('brandIcon');
+    const brandTitle = document.getElementById('brandTitle');
+    const badgeText = document.getElementById('badgeText');
+    const heroLabel = document.getElementById('heroLabel');
+    const heroCaption = document.getElementById('heroCaption');
+    const installBtnLabel = document.getElementById('installBtnLabel');
     const toast = document.getElementById('toast');
 
     function encodeCfg() {
@@ -1694,6 +1892,25 @@ function renderConfigPage(initialCfg) {
     }
 
     function syncUI() {
+      modeSyncBtn.classList.toggle('active', !state.lyricMode);
+      modeLyricBtn.classList.toggle('active', state.lyricMode);
+
+      if (state.lyricMode) {
+        brandIcon.textContent = 'SL';
+        brandTitle.textContent = 'SubAutomatic Lyrics';
+        badgeText.textContent = 'LYRIC-SYNC · SEPARATE';
+        heroLabel.innerHTML = 'Word-Spotlight<br />Lyric Engine';
+        heroCaption.textContent = 'WORD-BY-WORD PULSE';
+        installBtnLabel.textContent = 'Install SubAutomatic Lyrics';
+      } else {
+        brandIcon.textContent = 'SA';
+        brandTitle.textContent = 'SubAutomatic';
+        badgeText.textContent = 'AUTO-SYNC · EDGE';
+        heroLabel.innerHTML = 'Auto-Sync<br />Subtitle Engine';
+        heroCaption.textContent = 'STREAM-LOCKED';
+        installBtnLabel.textContent = 'Install SubAutomatic';
+      }
+
       langRows.forEach((row) => {
         const code = row.dataset.code;
         const active = state.langs.includes(code);
@@ -1705,11 +1922,12 @@ function renderConfigPage(initialCfg) {
       heroCount.innerHTML = String(count).padStart(2, '0') + '<span>LANG</span>';
       activeCountLabel.textContent = count + ' SELECTED';
 
-      toggleBackup.classList.toggle('active', state.backup);
-      toggleBackup.querySelector('small').textContent = state.backup ? 'BACKUP ON' : 'HIDDEN';
-
-      toggleFps.classList.toggle('active', state.fpsFix);
-      toggleFps.querySelector('small').textContent = state.fpsFix ? '23.9↔25' : 'OFF';
+      toggleBackup.classList.toggle('active', state.backup && !state.lyricMode);
+      toggleBackup.querySelector('small').textContent = state.lyricMode
+        ? 'SYNC MODE'
+        : state.backup
+        ? 'BACKUP ON'
+        : 'HIDDEN';
 
       toggleSdh.classList.toggle('active', state.sdh);
       toggleSdh.querySelector('small').textContent = state.sdh ? 'INCLUDED' : 'EXCLUDED';
@@ -1719,6 +1937,16 @@ function renderConfigPage(initialCfg) {
 
       manifestPreview.textContent = getManifestUrl();
     }
+
+    modeSyncBtn.addEventListener('click', () => {
+      state.lyricMode = false;
+      syncUI();
+    });
+
+    modeLyricBtn.addEventListener('click', () => {
+      state.lyricMode = true;
+      syncUI();
+    });
 
     langRows.forEach((row) => {
       row.addEventListener('click', () => {
@@ -1734,12 +1962,8 @@ function renderConfigPage(initialCfg) {
     });
 
     toggleBackup.addEventListener('click', () => {
+      if (state.lyricMode) return;
       state.backup = !state.backup;
-      syncUI();
-    });
-
-    toggleFps.addEventListener('click', () => {
-      state.fpsFix = !state.fpsFix;
       syncUI();
     });
 
@@ -1774,9 +1998,9 @@ function renderConfigPage(initialCfg) {
     });
 
     document.getElementById('resetBtn').addEventListener('click', () => {
-      state.langs = ['eng', 'tel', 'hin'];
+      state.lyricMode = false;
+      state.langs = ['eng', 'tel'];
       state.backup = true;
-      state.fpsFix = true;
       state.sdh = false;
       state.topPos = false;
       syncUI();
