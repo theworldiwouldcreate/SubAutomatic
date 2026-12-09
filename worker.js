@@ -1,7 +1,7 @@
 /**
  * SubAutomatic v2.1 — Multi-Source Multi-Cut Auto-Sync Subtitle Add-on
  * Sources: OpenSubtitles v3 + OpenSubtitles Mirror + Gestdown (Addic7ed)
- * Works across Stremio, Nuvio, Cinopsys, Vidi, and Omni.
+ * Works across Stremio, Nuvio, Cinopsys, Vidi, and 
  */
 
 const OPENSUBS_V3_BASE = "https://opensubtitles-v3.strem.io";
