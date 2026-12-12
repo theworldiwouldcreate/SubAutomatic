@@ -1,5 +1,5 @@
 /**
- * SubAutomatic v4.1 — Silent Background Auto-Sync + Optional Word-Spotlight Lyric Mode
+ * SubAutomatic v4.3 — Precision Background Auto-Sync + Syllable-Paced Lyric Spotlight
  * Languages: English, Telugu, Hindi, Tamil
  * Sources: OpenSubtitles v3 + OpenSubtitles Mirror + Gestdown (Addic7ed)
  */
@@ -144,9 +144,9 @@ function buildManifest(cfg) {
   if (cfg.lyricMode) {
     return {
       id: "community.subautomatic.lyrics",
-      version: "4.1.0",
+      version: "4.3.0",
       name: "SubAutomatic Lyrics",
-      description: `Word-by-word spotlight animated synced subtitles (${activeNames})`,
+      description: `Syllable-paced word-by-word synced subtitles (${activeNames})`,
       resources: [
         {
           name: "subtitles",
@@ -170,7 +170,7 @@ function buildManifest(cfg) {
 
   return {
     id: "community.subautomatic.autosync",
-    version: "4.1.0",
+    version: "4.3.0",
     name: "SubAutomatic",
     description: `Precision background auto-syncing subtitles (${activeNames})`,
     resources: [
@@ -485,9 +485,9 @@ async function handleSubtitles(url, type, id, extra, cfg) {
       const offsetSec = (syncResult.offsetMs / 1000).toFixed(1);
       const sign = syncResult.offsetMs >= 0 ? "+" : "";
       const hasShift =
-        Math.abs(syncResult.offsetMs) >= 250 ||
-        Math.abs(syncResult.scale - 1) >= 0.0005 ||
-        syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
+        Math.abs(syncResult.offsetMs) >= 120 ||
+        Math.abs(syncResult.scale - 1) >= 0.0004 ||
+        syncResult.segOffsets.some((s) => Math.abs(s) >= 250);
 
       const syncTag = syncResult.isMaster
         ? "Synced"
@@ -495,16 +495,16 @@ async function handleSubtitles(url, type, id, extra, cfg) {
         ? `Auto-Synced (${sign}${offsetSec}s)`
         : "Verified";
 
-      const modeTag = cfg.lyricMode ? `Spotlight · ${syncTag}` : syncTag;
+      const modeTag = cfg.lyricMode ? `Lyrics · ${syncTag}` : syncTag;
       const sdhTag = detectedSdh ? " [SDH]" : "";
       const badge = `${syncResult.accuracy}% · ${modeTag} · ${target.source}`;
 
-      const hasActFix = syncResult.segOffsets.some((s) => Math.abs(s) >= 350);
+      const hasActFix = syncResult.segOffsets.some((s) => Math.abs(s) >= 250);
       const segParam = hasActFix ? `&seg=${syncResult.segOffsets.join(",")}` : "";
       const posParam = cfg.topPos ? "&pos=top" : "";
       const lyricParam = cfg.lyricMode ? "&lyric=1" : "";
 
-      const syncedVttUrl = `${origin}/sub.vtt?src=${encodeURIComponent(
+      const syncedVttUrl = `${origin}/sub.vtt?v=43&src=${encodeURIComponent(
         target.url
       )}&offset=${Math.round(syncResult.offsetMs)}&scale=${syncResult.scale.toFixed(
         6
@@ -523,7 +523,7 @@ async function handleSubtitles(url, type, id, extra, cfg) {
     if (cfg.backup && !cfg.lyricMode && evaluated.length > 0) {
       const bestRaw = evaluated[0].target;
       const posParam = cfg.topPos ? "&pos=top" : "";
-      const origVttUrl = `${origin}/sub.vtt?src=${encodeURIComponent(
+      const origVttUrl = `${origin}/sub.vtt?v=43&src=${encodeURIComponent(
         bestRaw.url
       )}&offset=0&scale=1${posParam}`;
       outputSubtitles.push({
@@ -735,7 +735,7 @@ function fitLinearSync(pairs) {
     offsetMs = median(inliers.map((p) => p.tMaster - p.tTarget));
   }
 
-  if (Math.abs(offsetMs) < 220 && Math.abs(scale - 1) < 0.0004) {
+  if (Math.abs(offsetMs) < 100 && Math.abs(scale - 1) < 0.0004) {
     offsetMs = 0;
     scale = 1.0;
   }
@@ -768,7 +768,7 @@ function computeWordMatchedSync(masterCues, masterIndex, targetCues, hasHash) {
     for (let q = 0; q < 4; q++) {
       if (buckets[q].length >= 4) {
         const localMed = Math.round(median(buckets[q]));
-        if (Math.abs(localMed) >= 350 && Math.abs(localMed) <= 10000) {
+        if (Math.abs(localMed) >= 250 && Math.abs(localMed) <= 10000) {
           segOffsets[q] = localMed;
         }
       }
@@ -838,7 +838,7 @@ function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetP
   }
 
   let offsetMs = earlyDeltas.length >= 3 ? median(earlyDeltas) : mStart - tStart * scale;
-  if (Math.abs(offsetMs) < 250 && Math.abs(scale - 1) < 0.0004) {
+  if (Math.abs(offsetMs) < 120 && Math.abs(scale - 1) < 0.0004) {
     offsetMs = 0;
     scale = 1.0;
   }
@@ -859,7 +859,7 @@ function computeCrossLanguageSync(masterCues, targetCues, streamProfile, targetP
     for (let q = 0; q < 4; q++) {
       if (buckets[q].length >= 4) {
         const localMed = Math.round(median(buckets[q]));
-        if (Math.abs(localMed) >= 350 && Math.abs(localMed) <= 10000) {
+        if (Math.abs(localMed) >= 250 && Math.abs(localMed) <= 10000) {
           segOffsets[q] = localMed;
         }
       }
@@ -1002,8 +1002,20 @@ function median(arr) {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  SRT Parser, Word-Spotlight Generator & Edge-Cached WebVTT Delivery        */
+/*  SRT Parser, Syllable-Paced Lyric Spotlight & Edge-Cached WebVTT           */
 /* -------------------------------------------------------------------------- */
+
+function countSyllables(word) {
+  const clean = word.toLowerCase().replace(/[^a-z]/g, "");
+  if (!clean) return Math.max(1, Math.ceil(word.length / 2.5)); // Indic/non-Latin scripts
+  if (clean.length <= 3) return 1;
+  const trimmed = clean
+    .replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, "")
+    .replace(/^y/, "")
+    .replace(/(ia|io|iu|eo|ua|uo|oing)/g, "a-a");
+  const matches = trimmed.match(/[aeiouy]{1,2}/g);
+  return matches ? Math.max(1, matches.length) : 1;
+}
 
 async function handleVttDelivery(request, url, ctx) {
   const cache = caches.default;
@@ -1043,7 +1055,6 @@ async function handleVttDelivery(request, url, ctx) {
     const lastTime = cues[cues.length - 1].start;
     const durationMs = Math.max(1, lastTime - firstTime);
 
-    // Pre-compute aligned timestamps so adjacent cues never overlap
     const aligned = cues.map((c) => {
       const q = Math.min(3, Math.floor(((c.start - firstTime) / durationMs) * 4));
       const actShift = segOffsets[q] || 0;
@@ -1094,9 +1105,8 @@ function buildWordSpotlightCues(startMs, endMs, rawText, cueSettings) {
   const cleanText = rawText.replace(/<[^>]+>/g, "").replace(/\{[^}]+\}/g, "").trim();
   const totalDuration = endMs - startMs;
 
-  // Keep bracketed SDH tags or ultra-short cues intact
   if (
-    totalDuration < 450 ||
+    totalDuration < 400 ||
     /^\[.*\]$/.test(cleanText) ||
     /^\(.*\)$/.test(cleanText)
   ) {
@@ -1120,60 +1130,102 @@ function buildWordSpotlightCues(startMs, endMs, rawText, cueSettings) {
   if (wordTokenIndices.length <= 1) {
     return [
       `${formatVttTime(startMs)} --> ${formatVttTime(endMs)}${cueSettings}`,
-      cleanText,
+      `<font color="#FFB800"><b><u>${cleanText}</u></b></font>`,
       ""
     ];
   }
 
-  // Group into 2-word steps if sentence is very long so steps never drop below ~140ms
-  const maxSteps = Math.max(2, Math.floor(totalDuration / 145));
-  const groupSize = wordTokenIndices.length > maxSteps ? 2 : 1;
-  const groups = [];
+  // Compute realistic spoken duration per word (~205ms/syllable + clause/speaker pauses)
+  // This prevents stretching a 1.5s line across 4s of empty SRT reading-dwell time!
+  const wordDurations = [];
+  const pauseAfter = [];
 
-  for (let i = 0; i < wordTokenIndices.length; i += groupSize) {
-    groups.push(wordTokenIndices.slice(i, i + groupSize));
+  for (let wIdx = 0; wIdx < wordTokenIndices.length; wIdx++) {
+    const tokPos = wordTokenIndices[wIdx];
+    const word = tokens[tokPos];
+    const syllables = countSyllables(word);
+
+    // Base spoken duration for this word
+    let dur = 75 + syllables * 195;
+    wordDurations.push(dur);
+
+    // Check pause after this word (punctuation or newline/speaker turn before next word)
+    let pause = 0;
+    if (/\.{2,}|—|--/.test(word)) pause += 340;
+    else if (/[.!?…]$/.test(word)) pause += 240;
+    else if (/[,;:]$/.test(word)) pause += 130;
+
+    if (wIdx < wordTokenIndices.length - 1) {
+      const nextTokPos = wordTokenIndices[wIdx + 1];
+      const between = tokens.slice(tokPos + 1, nextTokPos).join("");
+      const nextWord = tokens[nextTokPos];
+      if (between.includes("\n") && /^[-–—]/.test(nextWord)) {
+        pause += 300; // Second character speaker switch
+      } else if (between.includes("\n")) {
+        pause += 110;
+      }
+    }
+    pauseAfter.push(pause);
   }
 
-  // Compute syllable/character + punctuation weights for natural speech pacing
-  const weights = groups.map((grp) => {
-    let w = 0;
-    for (const idx of grp) {
-      const word = tokens[idx];
-      const letters = word.replace(/[^\p{L}\p{N}]/gu, "");
-      w += Math.max(2, letters.length);
-      if (/[,;:]$/.test(word)) w += 2.5;
-      else if (/[.!?…]$/.test(word)) w += 4.0;
-    }
-    return w;
-  });
+  const rawSpeechTotal =
+    wordDurations.reduce((a, b) => a + b, 0) + pauseAfter.reduce((a, b) => a + b, 0);
 
-  const totalWeight = weights.reduce((acc, v) => acc + v, 0) || 1;
+  // Small 45ms speech-onset lead-in, then clamp active sweep to realistic spoken time
+  const leadMs = totalDuration > 600 ? 45 : 0;
+  const availableMs = Math.max(250, totalDuration - leadMs);
+  const activeSweepMs = Math.min(availableMs, Math.max(420, rawSpeechTotal));
+  const timeScale = activeSweepMs / Math.max(1, rawSpeechTotal);
+
   const out = [];
-  let cursorMs = startMs;
-
-  for (let g = 0; g < groups.length; g++) {
-    const isLast = g === groups.length - 1;
-    const stepMs = isLast
-      ? endMs - cursorMs
-      : Math.max(120, Math.round((weights[g] / totalWeight) * totalDuration));
-    const stepEnd = isLast ? endMs : Math.min(endMs, cursorMs + stepMs);
-
-    if (stepEnd <= cursorMs) break;
-
-    const activeSet = new Set(groups[g]);
-    const rendered = tokens
-      .map((tok, idx) =>
-        activeSet.has(idx)
-          ? `<font color="#FFB800"><b><u>${tok}</u></b></font>`
-          : tok
-      )
-      .join("");
-
-    out.push(`${formatVttTime(cursorMs)} --> ${formatVttTime(stepEnd)}${cueSettings}`);
-    out.push(rendered);
+  if (leadMs > 0) {
+    out.push(`${formatVttTime(startMs)} --> ${formatVttTime(startMs + leadMs)}${cueSettings}`);
+    out.push(cleanText);
     out.push("");
+  }
 
-    cursorMs = stepEnd;
+  let cursorMs = startMs + leadMs;
+  const sweepEndTarget = startMs + leadMs + activeSweepMs;
+
+  for (let wIdx = 0; wIdx < wordTokenIndices.length; wIdx++) {
+    const isLastWord = wIdx === wordTokenIndices.length - 1;
+    const scaledWordMs = Math.max(110, Math.round(wordDurations[wIdx] * timeScale));
+    const scaledPauseMs = Math.round(pauseAfter[wIdx] * timeScale);
+
+    const wordEnd = isLastWord
+      ? sweepEndTarget
+      : Math.min(sweepEndTarget, cursorMs + scaledWordMs);
+
+    if (wordEnd > cursorMs) {
+      const activeTokPos = wordTokenIndices[wIdx];
+      const rendered = tokens
+        .map((tok, idx) =>
+          idx === activeTokPos
+            ? `<font color="#FFB800"><b><u>${tok}</u></b></font>`
+            : tok
+        )
+        .join("");
+
+      out.push(`${formatVttTime(cursorMs)} --> ${formatVttTime(wordEnd)}${cueSettings}`);
+      out.push(rendered);
+      out.push("");
+      cursorMs = wordEnd;
+    }
+
+    // Insert clean un-underlined pause during speaker turns / dramatic ellipses
+    if (!isLastWord && scaledPauseMs >= 140 && cursorMs + scaledPauseMs < sweepEndTarget) {
+      out.push(`${formatVttTime(cursorMs)} --> ${formatVttTime(cursorMs + scaledPauseMs)}${cueSettings}`);
+      out.push(cleanText);
+      out.push("");
+      cursorMs += scaledPauseMs;
+    }
+  }
+
+  // Keep full sentence visible cleanly during any remaining reading-dwell tail
+  if (endMs - cursorMs >= 80) {
+    out.push(`${formatVttTime(cursorMs)} --> ${formatVttTime(endMs)}${cueSettings}`);
+    out.push(cleanText);
+    out.push("");
   }
 
   return out.length > 0
@@ -1261,7 +1313,7 @@ async function fetchWithTimeout(resource, timeoutMs, extraHeaders = {}) {
     return await fetch(resource, {
       signal: controller.signal,
       headers: {
-        "User-Agent": "SubAutomatic/4.1 (Stremio Addon)",
+        "User-Agent": "SubAutomatic/4.3 (Stremio Addon)",
         ...extraHeaders
       }
     });
@@ -1489,7 +1541,6 @@ function renderConfigPage(initialCfg) {
       background: var(--amber);
     }
 
-    /* Separate Add-on Switcher (Standard Sync First, Lyric Mode Optional) */
     .addon-switch {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1900,7 +1951,7 @@ function renderConfigPage(initialCfg) {
         brandTitle.textContent = 'SubAutomatic Lyrics';
         badgeText.textContent = 'LYRIC-SYNC · SEPARATE';
         heroLabel.innerHTML = 'Word-Spotlight<br />Lyric Engine';
-        heroCaption.textContent = 'WORD-BY-WORD PULSE';
+        heroCaption.textContent = 'SYLLABLE-PACED';
         installBtnLabel.textContent = 'Install SubAutomatic Lyrics';
       } else {
         brandIcon.textContent = 'SA';
